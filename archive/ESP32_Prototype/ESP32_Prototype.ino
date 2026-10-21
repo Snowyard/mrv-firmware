@@ -1,5 +1,6 @@
 /*
-  EVR Remote Voltmeter — unit firmware, rev 0.1 ("Step 2: real radio, fake numbers")
+  ARCHIVED — ESP32 proof-of-concept (Sept 2026). Current firmware: Opta_Voltmeter/
+  EVR Remote Voltmeter — ESP32 prototype firmware, rev 0.1 ("Step 2: real radio, fake numbers")
   ELEC 491 · Group 208 · Bruno — Communication & HMI
 
   What this does

@@ -1,10 +1,16 @@
-# EVR Remote Voltmeter — Unit Firmware (rev 0.1)
+# ARCHIVED — ESP32 proof-of-concept (Sept 2026)
+
+> **Not the current firmware.** The project uses the Arduino Opta: see `../../Opta_Voltmeter/`.
+> This sketch was the Step 2 prototype on an ESP32 dev board (own Wi-Fi + HMI page + WebSocket, simulated data only).
+> Kept for design history and as a reference for the WebSocket multi-viewer upgrade.
+
+# EVR Remote Voltmeter — ESP32 prototype firmware (rev 0.1)
 
 Step 2 of the working-backwards plan: a real ESP32 hosting its own Wi-Fi, serving the HMI, and pushing (simulated) channel data over a WebSocket. Replace `readChannels()` when the ADC exists and nothing else changes.
 
 ```
-EVR_Voltmeter/
-├── EVR_Voltmeter.ino     the sketch
+ESP32_Prototype/
+├── ESP32_Prototype.ino     the sketch
 ├── index_html.h          the HMI page, gzipped, as a byte array (generated)
 ├── tools/make_index_h.py regenerates index_html.h from the HMI .html
 └── README.md             this file
@@ -39,7 +45,7 @@ Anything with "ESP32" on it and a USB port will work. If the can has an **IPEX/U
 
 ## 3. Build and flash
 
-1. Open `EVR_Voltmeter.ino`.
+1. Open `ESP32_Prototype.ino`.
 2. *Tools → Board* → the board from step 1. *Tools → Port* → the `/dev/cu.usbserial…` or `/dev/cu.usbmodem…` entry.
 3. For **ESP32-S3** boards only: *Tools → USB CDC On Boot → Enabled* (so Serial Monitor works).
 4. Click **Upload** (→). If it hangs on "Connecting…", hold the **BOOT** button on the board until it starts writing.
