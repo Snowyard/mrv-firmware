@@ -1,0 +1,470 @@
+/*
+  EVR Remote Voltmeter — Arduino Opta WiFi firmware, rev 0.2 (Modbus RTU)
+  ELEC 491 · Group 208 · Bruno — Controls, Communication & HMI
+
+  What this does
+    1. Starts a Wi-Fi access point:  SSID "EVR-Voltmeter", password "voltmeter1", IP 192.168.4.1
+    2. Serves the HMI page (gzipped, from index_html.h) at  http://192.168.4.1/
+    3. Answers  GET /data  with the channel JSON. The page polls it 5 times a second.
+    4. Accepts  POST /cmd  from the page (e.g. {"cmd":"reset_minmax"}) and logs it.
+
+  Where the numbers come from (set SOURCE below)
+    SOURCE_SIM     — simulated 8 channels, same behaviour as the browser simulator
+    SOURCE_ANALOG  — the Opta's own inputs I1…I8 read as 0–10 V, scaled to volts AC
+    SOURCE_MODBUS  — Modbus RTU master on the Opta's RS-485 port: one QEED voltmeter per channel,
+                     plus an optional temperature sensor on the same bus   ← default
+
+  Board: "Arduino Opta" (Boards Manager → "Arduino Mbed OS Opta Boards")
+  Library (Library Manager): "ArduinoModbus" by Arduino (installs "ArduinoRS485" with it)
+  See README.md → "Modbus bring-up" for wiring and the serial test commands.
+
+  Message contract (must match the comment block at the top of the HMI file):
+    { "t": <uptime ms>, "unit": {"batt":null,"temp":21.4,"fw":"opta-0.2.1"},   (temp null = no sensor / no reading)
+      "ch": [ {"v":120.4,"hz":60.0,"f":0}, ... 8 entries ... ] }
+    f: 0 ok, 1 fuse open, 2 over-range, 3 meter/ADC not responding.  v may be null.
+    A channel entry of null = "no fresh reading this time" → the page greys it to STALE after 1.5 s.
+*/
+
+#include <WiFi.h>
+#include "index_html.h"
+
+// ================================================================ CONFIG
+#define SOURCE_SIM     0
+#define SOURCE_ANALOG  1
+#define SOURCE_MODBUS  2
+#define SOURCE         SOURCE_MODBUS      // ← SOURCE_ANALOG / SOURCE_SIM still available
+
+static const char* AP_SSID    = "EVR-Voltmeter";
+static const char* AP_PASS    = "voltmeter1";        // at least 8 characters
+static const char* FW_VERSION = "opta-0.2.1";
+static const int N = 8;
+
+#if SOURCE == SOURCE_MODBUS
+#include <ArduinoRS485.h>
+#include <ArduinoModbus.h>
+
+// ---- RS-485 line settings. Must match EVERY device on the bus. --------------------------------
+static const uint32_t MB_BAUD       = 9600;        // QE-POWER-M default (DIP1=1, DIP2=0 also forces 9600)
+static const uint16_t MB_FRAMING    = SERIAL_8N1;  // QE-POWER-M default: no parity. Temp sensor must match.
+static const uint32_t MB_TIMEOUT_MS = 150;         // wait this long for a reply before calling it a miss
+
+// ---- Which Modbus address is wired to which channel. 0 = nothing fitted on that channel. -------
+//      Today's protoboard test: one device at address 1 on CH1.
+static const uint8_t METER_ADDR[N] = { 1, 0, 0, 0, 0, 0, 0, 0 };   // QE-POWER-M default address 1 on CH1
+//      Eight QEED meters later:      { 1, 2, 3, 4, 5, 6, 7, 8 }
+
+// ---- Register map: copy from the device's Modbus manual. ---------------------------------------
+//  addr : register address as sent on the wire (0-based). If the manual says "40001" or "30001",
+//         use 0; "40011" → 10. Some manuals already give 0-based hex (0x0000) — use as is.
+//  table: HOLDING_REGISTERS (function 03) or INPUT_REGISTERS (function 04) — the manual says which.
+//  type : U16 / S16 = one register;  U32 / S32 / F32 = two registers.
+//  swap : true if the manual says the LOW word comes first ("word swapped", "CDAB").
+//  scale: multiply the raw number by this to get volts / hertz (e.g. 0.1 if 2405 means 240.5 V).
+enum RegType : uint8_t { U16, S16, U32, S32, F32 };
+struct RegDef { int32_t addr; int table; RegType type; bool swap; float scale; };
+
+// QE-POWER-M (manual Rev. A.1, register map p.17-18). Function 03 only. Floats are LSW-first → swap = true.
+//   40359 RMS voltage [V]  → physical 358      40425 Frequency [Hz] → physical 424
+//   40485 internal temperature [°C] → 484      (40001-based "logical" address minus 40001 = physical)
+static const RegDef REG_VOLTS = { 358, HOLDING_REGISTERS, F32, true, 1.0f };
+static const RegDef REG_HZ    = { 424, HOLDING_REGISTERS, F32, true, 1.0f };       // -1 = don't read frequency
+
+// ---- Temperature sensor on the same RS-485 bus (optional). -------------------------------------
+//      Must have its OWN address (different from every meter) and the same baud / framing.
+// Rookin RS-485 temperature/humidity transmitter. NOT YET VERIFIED — no register table in hand.
+//   Likely ships as address 1 (same as the QEED!) → re-address it to 2 BEFORE putting both on the bus
+//   (see MODBUS_BRINGUP.md, "w" command). Placeholder below = the most common pattern for these
+//   sensors: function 04, register 0x0001 = temperature x10 (signed). Confirm with the 'R' dump.
+static const uint8_t TEMP_ADDR = 2;                                                 // ← CHECK; 0 = no sensor
+static const RegDef  REG_TEMP  = { 0x0001, INPUT_REGISTERS, S16, false, 0.1f };     // ← CHECK (215 → 21.5 °C)
+static const uint32_t TEMP_STALE_MS = 5000;   // no good temperature reply for this long → show "—"
+
+// ---- Spacing between bus transactions (Felix: "poll the QEED, short delay, then poll the temp sensor").
+static const uint32_t MB_GAP_MS = 20;         // ← raise to 50–100 if a slow device misses replies
+
+static const float   OVER_RANGE_V = 300.0f;   // above this → OVER on the tile
+static const uint8_t FAIL_LIMIT   = 3;        // this many misses in a row → "meter not responding" (f:3)
+#endif
+
+#if SOURCE == SOURCE_ANALOG
+static const float FULL_SCALE_VAC = 300.0f;   // 0–10 V on I1…I8 = 0–FULL_SCALE_VAC on the measured circuit
+#endif
+
+static const uint32_t SAMPLE_INTERVAL_MS = 200;   // SIM / ANALOG refresh (Modbus polls continuously)
+
+// ================================================================ STATE
+struct Channel { float v; float hz; uint8_t f; bool report; };
+Channel ch[N];
+float unitTemp = NAN;            // °C from the temperature sensor; NAN = none / stale
+WiFiServer server(80);
+int wifiStatus = WL_IDLE_STATUS;
+bool verbose = false;
+
+// ================================================================ MEASUREMENT: SIM
+#if SOURCE == SOURCE_SIM
+void readChannels() {
+  static const float nom[N] = {120, 120, 120, 120, 240, 240, 120, 0};   // CH8 unconnected
+  static int faultCh = -1; static uint32_t faultUntil = 0;
+  uint32_t now = millis();
+  if (now > faultUntil && random(0, 100) < 1) { faultCh = random(0, 7); faultUntil = now + 5000; }
+  float t = now / 1000.0f;
+  for (int i = 0; i < N; i++) {
+    float v = nom[i] > 0 ? nom[i] * (1.0f + random(-600, 600) / 100000.0f) + 0.8f * sinf(t / 3.0f + i)
+                         : 0.3f * random(0, 100) / 100.0f;
+    ch[i] = { v, nom[i] > 0 ? 60.0f + random(-2, 2) / 100.0f : NAN, 0, true };
+    if (i == faultCh && now < faultUntil) { ch[i].f = 1; ch[i].v = NAN; }      // fuse open
+  }
+}
+void measurementSetup() {}
+void measurementTick() { static uint32_t last = 0; if (millis() - last >= SAMPLE_INTERVAL_MS) { last = millis(); readChannels(); } }
+#endif
+
+// ================================================================ MEASUREMENT: ANALOG
+#if SOURCE == SOURCE_ANALOG
+// Opta inputs I1…I8 = A0…A7. 12-bit; Arduino's Opta scaling: Vin = raw × (3.249 / 4095) / 0.3034
+static const int PINS[N] = {A0, A1, A2, A3, A4, A5, A6, A7};
+void readChannels() {
+  for (int i = 0; i < N; i++) {
+    float vin = analogRead(PINS[i]) * (3.249f / 4095.0f) / 0.3034f;   // 0–10 V
+    if (vin > 10.3f) { ch[i] = { NAN, NAN, 2, true }; continue; }     // over-range
+    ch[i] = { vin / 10.0f * FULL_SCALE_VAC, NAN, 0, true };
+  }
+}
+void measurementSetup() { analogReadResolution(12); }
+void measurementTick() { static uint32_t last = 0; if (millis() - last >= SAMPLE_INTERVAL_MS) { last = millis(); readChannels(); } }
+#endif
+
+// ================================================================ MEASUREMENT: MODBUS RTU
+#if SOURCE == SOURCE_MODBUS
+struct MeterStat { uint32_t ok, miss; uint8_t streak; uint32_t lastOkMs; char lastErr[40]; };
+MeterStat mstat[N];
+
+const char* typeName(RegType t) { switch (t) { case U16: return "U16"; case S16: return "S16"; case U32: return "U32"; case S32: return "S32"; default: return "F32"; } }
+
+// Read one value. Returns false on timeout / CRC / exception. raw[] gets the register words for debugging.
+bool readValue(uint8_t id, const RegDef& r, float& out, uint16_t raw[2]) {
+  int n = (r.type == U16 || r.type == S16) ? 1 : 2;
+  if (ModbusRTUClient.requestFrom(id, r.table, r.addr, n) != n) return false;
+  for (int k = 0; k < n; k++) raw[k] = (uint16_t)ModbusRTUClient.read();
+  uint32_t w = (n == 1) ? raw[0] : (r.swap ? ((uint32_t)raw[1] << 16) | raw[0] : ((uint32_t)raw[0] << 16) | raw[1]);
+  float x;
+  switch (r.type) {
+    case U16: x = (uint16_t)w; break;
+    case S16: x = (int16_t)w;  break;
+    case U32: x = (uint32_t)w; break;
+    case S32: x = (int32_t)w;  break;
+    default:  memcpy(&x, &w, 4); break;
+  }
+  if (!isfinite(x)) return false;
+  out = x * r.scale;
+  return true;
+}
+
+// ---- one voltmeter channel -------------------------------------------------------------------
+void pollMeter(int i) {
+  uint8_t id = METER_ADDR[i];
+  float v = NAN, hz = NAN; uint16_t rv[2] = {0, 0}, rh[2] = {0, 0};
+  bool okV = readValue(id, REG_VOLTS, v, rv);
+  bool okH = true;
+  if (okV && REG_HZ.addr >= 0) { delay(MB_GAP_MS); okH = readValue(id, REG_HZ, hz, rh); }
+
+  MeterStat& s = mstat[i];
+  if (okV) {
+    s.ok++; s.streak = 0; s.lastOkMs = millis();
+    if (v > OVER_RANGE_V) ch[i] = { NAN, NAN, 2, true };
+    else                  ch[i] = { v, okH ? hz : NAN, 0, true };
+    if (verbose) {
+      Serial.print("[mb] CH"); Serial.print(i + 1); Serial.print(" addr "); Serial.print(id);
+      Serial.print("  raw 0x"); Serial.print(rv[0], HEX);
+      if (REG_VOLTS.type >= U32) { Serial.print(" 0x"); Serial.print(rv[1], HEX); }
+      Serial.print("  → "); Serial.print(v, 2); Serial.print(" V");
+      if (REG_HZ.addr >= 0) { Serial.print("  "); Serial.print(hz, 2); Serial.print(" Hz"); }
+      Serial.println();
+    }
+  } else {
+    s.miss++; s.streak++;
+    strncpy(s.lastErr, ModbusRTUClient.lastError() ? ModbusRTUClient.lastError() : "no reply", sizeof s.lastErr - 1);
+    // One miss: send nothing for this channel (page goes STALE if it persists).
+    // FAIL_LIMIT misses in a row: report "meter not responding".
+    ch[i] = (s.streak >= FAIL_LIMIT) ? Channel{ NAN, NAN, 3, true } : Channel{ ch[i].v, ch[i].hz, ch[i].f, false };
+    if (verbose) { Serial.print("[mb] CH"); Serial.print(i + 1); Serial.print(" addr "); Serial.print(id);
+                   Serial.print("  MISS ("); Serial.print(s.lastErr); Serial.println(")"); }
+  }
+}
+
+// ---- temperature sensor ----------------------------------------------------------------------
+MeterStat tstat;
+void pollTemp() {
+  float t = NAN; uint16_t raw[2] = {0, 0};
+  if (readValue(TEMP_ADDR, REG_TEMP, t, raw)) {
+    tstat.ok++; tstat.streak = 0; tstat.lastOkMs = millis();
+    unitTemp = t;
+    if (verbose) { Serial.print("[mb] TEMP addr "); Serial.print(TEMP_ADDR); Serial.print("  raw 0x"); Serial.print(raw[0], HEX);
+                   if (REG_TEMP.type >= U32) { Serial.print(" 0x"); Serial.print(raw[1], HEX); }
+                   Serial.print("  → "); Serial.print(t, 2); Serial.println(" °C"); }
+  } else {
+    tstat.miss++; tstat.streak++;
+    strncpy(tstat.lastErr, ModbusRTUClient.lastError() ? ModbusRTUClient.lastError() : "no reply", sizeof tstat.lastErr - 1);
+    if (verbose) { Serial.print("[mb] TEMP addr "); Serial.print(TEMP_ADDR); Serial.print("  MISS ("); Serial.print(tstat.lastErr); Serial.println(")"); }
+  }
+  if (millis() - tstat.lastOkMs > TEMP_STALE_MS) unitTemp = NAN;    // never show an old temperature as current
+}
+
+// ---- scheduler: one bus transaction slot per call, with a gap between transactions ------------
+//      Slots 0..N-1 = voltmeter channels, slot N = temperature sensor. Empty slots are skipped.
+void pollNext() {
+  static int slot = -1;
+  static uint32_t lastTx = 0;
+  if (millis() - lastTx < MB_GAP_MS) return;          // the "short delay" between devices
+  for (int tries = 0; tries <= N; tries++) {
+    slot = (slot + 1) % (N + 1);
+    if (slot < N && METER_ADDR[slot]) { pollMeter(slot); break; }
+    if (slot < N) { ch[slot] = { NAN, NAN, 0, false }; continue; }   // not fitted → "—"
+    if (slot == N && TEMP_ADDR)  { pollTemp(); break; }
+  }
+  lastTx = millis();
+}
+
+void measurementSetup() {
+  for (int i = 0; i < N; i++) ch[i] = { NAN, NAN, 0, false };
+  const float bit_us = 1e6f / MB_BAUD;
+  RS485.setDelays(bit_us * 9.6f * 3.5f, bit_us * 9.6f * 3.5f);   // inter-frame gaps per Arduino's Opta Modbus guide
+  if (!ModbusRTUClient.begin(MB_BAUD, MB_FRAMING)) {
+    Serial.println("[mb] Failed to start Modbus RTU client");
+  }
+  ModbusRTUClient.setTimeout(MB_TIMEOUT_MS);
+  Serial.print("[mb] Modbus RTU master: "); Serial.print(MB_BAUD); Serial.print(" baud, timeout ");
+  Serial.print(MB_TIMEOUT_MS); Serial.print(" ms, volts @ reg "); Serial.print(REG_VOLTS.addr);
+  Serial.print(REG_VOLTS.table == INPUT_REGISTERS ? " (input, fn 04) " : " (holding, fn 03) ");
+  Serial.print(typeName(REG_VOLTS.type)); Serial.print(" x"); Serial.println(REG_VOLTS.scale, 4);
+  if (TEMP_ADDR) { Serial.print("[mb] temperature sensor: addr "); Serial.print(TEMP_ADDR); Serial.print(", reg ");
+                   Serial.print(REG_TEMP.addr); Serial.print(REG_TEMP.table == INPUT_REGISTERS ? " (input, fn 04) " : " (holding, fn 03) ");
+                   Serial.print(typeName(REG_TEMP.type)); Serial.print(" x"); Serial.println(REG_TEMP.scale, 4); }
+  for (int i = 0; i < N; i++)
+    if (TEMP_ADDR && METER_ADDR[i] == TEMP_ADDR) Serial.println("[mb] WARNING: temperature sensor and a meter share the same address — replies will collide");
+}
+
+void measurementTick() { pollNext(); }
+
+// ---- serial bring-up tools -------------------------------------------------------------------
+void scanBus(int maxAddr) {
+  Serial.print("[scan] addresses 1-"); Serial.print(maxAddr); Serial.println(" (one register at the volts address)...");
+  int found = 0;
+  for (int a = 1; a <= maxAddr; a++) {
+    if (ModbusRTUClient.requestFrom(a, REG_VOLTS.table, max((int32_t)0, REG_VOLTS.addr), 1) == 1) {
+      Serial.print("  FOUND addr "); Serial.print(a); Serial.print("  raw 0x"); Serial.println(ModbusRTUClient.read(), HEX);
+      found++;
+    }
+  }
+  if (!found) Serial.println("  nothing answered — check baud/framing, swap A/B, check the device's address");
+  Serial.println("[scan] done");
+}
+
+void dumpRegisters(bool tempSensor) {
+  int id = 0, start = 0;
+  if (tempSensor) { id = TEMP_ADDR; start = max((int32_t)0, REG_TEMP.addr); }
+  else { for (int i = 0; i < N; i++) if (METER_ADDR[i]) { id = METER_ADDR[i]; break; } start = max((int32_t)0, REG_VOLTS.addr); }
+  if (!id) { Serial.println("[dump] no address configured for that device"); return; }
+  const int tables[2] = { HOLDING_REGISTERS, INPUT_REGISTERS };
+  for (int t = 0; t < 2; t++) {
+    Serial.print("[dump] addr "); Serial.print(id); Serial.print(t ? "  INPUT regs (fn 04) " : "  HOLDING regs (fn 03) ");
+    Serial.print(start); Serial.print("…"); Serial.println(start + 15);
+    if (ModbusRTUClient.requestFrom(id, tables[t], start, 16) != 16) {
+      Serial.print("  no reply ("); Serial.print(ModbusRTUClient.lastError()); Serial.println(")"); continue;
+    }
+    for (int k = 0; k < 16; k++) {
+      long r = ModbusRTUClient.read();
+      Serial.print("  "); Serial.print(start + k); Serial.print(": 0x"); Serial.print(r, HEX);
+      Serial.print(" ("); Serial.print(r); Serial.println(")");
+    }
+  }
+}
+
+// "w 1 256 2" → write value 2 to holding register 256 on device 1 (hex OK: w 1 0x100 2).
+// Used once, to change a device's Modbus address before it shares the bus with another device.
+void writeCommand() {
+  String line = Serial.readStringUntil('\n'); line.trim();
+  long v[3]; int n = 0; int pos = 0;
+  while (n < 3 && pos < (int)line.length()) {
+    while (pos < (int)line.length() && line[pos] == ' ') pos++;
+    int end = line.indexOf(' ', pos); if (end < 0) end = line.length();
+    if (end > pos) v[n++] = strtol(line.substring(pos, end).c_str(), nullptr, 0);
+    pos = end;
+  }
+  if (n != 3) { Serial.println("[write] usage: w <device addr> <register> <value>"); return; }
+  Serial.print("[write] device "); Serial.print(v[0]); Serial.print("  reg "); Serial.print(v[1]);
+  Serial.print(" := "); Serial.print(v[2]);
+  if (ModbusRTUClient.holdingRegisterWrite((int)v[0], (int)v[1], (uint16_t)v[2])) Serial.println("  OK");
+  else { Serial.print("  FAILED ("); Serial.print(ModbusRTUClient.lastError()); Serial.println(")"); }
+}
+
+void printStatus() {
+  Serial.println("[status] ch  addr   ok    miss  last value        last error");
+  for (int i = 0; i < N; i++) {
+    if (!METER_ADDR[i]) continue;
+    char line[120];
+    snprintf(line, sizeof line, "         %-3d %-5u %-5lu %-5lu %-8s %-7s %s", i + 1, METER_ADDR[i],
+             (unsigned long)mstat[i].ok, (unsigned long)mstat[i].miss,
+             isnan(ch[i].v) ? "—" : String(ch[i].v, 1).c_str(),
+             ch[i].f == 3 ? "NO-RESP" : ch[i].f == 2 ? "OVER" : "", mstat[i].lastErr);
+    Serial.println(line);
+  }
+  if (TEMP_ADDR) {
+    char line[120];
+    snprintf(line, sizeof line, "         T   %-5u %-5lu %-5lu %-8s %-7s %s", TEMP_ADDR,
+             (unsigned long)tstat.ok, (unsigned long)tstat.miss,
+             isnan(unitTemp) ? "—" : (String(unitTemp, 1) + "C").c_str(), "", tstat.lastErr);
+    Serial.println(line);
+  }
+}
+#endif
+
+// ================================================================ JSON
+size_t buildMessage(char* buf, size_t cap) {
+  char t[12];
+  if (isnan(unitTemp)) strcpy(t, "null"); else snprintf(t, sizeof t, "%.1f", unitTemp);
+  size_t n = snprintf(buf, cap, "{\"t\":%lu,\"unit\":{\"batt\":null,\"temp\":%s,\"fw\":\"%s\"},\"ch\":[",
+                      (unsigned long)millis(), t, FW_VERSION);
+  for (int i = 0; i < N; i++) {
+    if (i) n += snprintf(buf + n, cap - n, ",");
+    if (!ch[i].report) { n += snprintf(buf + n, cap - n, "null"); continue; }
+    n += snprintf(buf + n, cap - n, "{\"v\":");
+    if (isnan(ch[i].v)) n += snprintf(buf + n, cap - n, "null");
+    else                n += snprintf(buf + n, cap - n, "%.1f", ch[i].v);
+    if (!isnan(ch[i].hz)) n += snprintf(buf + n, cap - n, ",\"hz\":%.2f", ch[i].hz);
+    n += snprintf(buf + n, cap - n, ",\"f\":%u}", ch[i].f);
+  }
+  n += snprintf(buf + n, cap - n, "]}");
+  return n;
+}
+
+// ================================================================ HTTP
+void sendHeaders(WiFiClient& c, int code, const char* type, size_t len, bool gzip) {
+  c.print("HTTP/1.1 "); c.print(code); c.println(code == 200 ? " OK" : (code == 204 ? " No Content" : " Not Found"));
+  c.print("Content-Type: "); c.println(type);
+  c.print("Content-Length: "); c.println((unsigned long)len);
+  if (gzip) c.println("Content-Encoding: gzip");
+  c.println("Cache-Control: no-store");
+  c.println("Access-Control-Allow-Origin: *");
+  c.println("Connection: close");
+  c.println();
+}
+
+void handleClient(WiFiClient& c) {
+  String line, method, path; int contentLength = 0; bool first = true;
+  uint32_t start = millis();
+  while (c.connected() && millis() - start < 1000) {
+    if (!c.available()) { delay(1); continue; }
+    char k = c.read();
+    if (k == '\r') continue;
+    if (k != '\n') { if (line.length() < 200) line += k; continue; }
+    if (first) {
+      int s1 = line.indexOf(' '), s2 = line.indexOf(' ', s1 + 1);
+      method = line.substring(0, s1); path = line.substring(s1 + 1, s2);
+      first = false;
+    } else if (line.length() == 0) {
+      break;                                          // end of headers
+    } else if (line.startsWith("Content-Length:") || line.startsWith("content-length:")) {
+      contentLength = line.substring(15).toInt();
+    }
+    line = "";
+  }
+  int q = path.indexOf('?'); if (q >= 0) path = path.substring(0, q);
+
+  if (method == "GET" && path == "/data") {
+    static char buf[768];
+    size_t n = buildMessage(buf, sizeof buf);
+    sendHeaders(c, 200, "application/json", n, false);
+    c.write((const uint8_t*)buf, n);
+  } else if (method == "GET" && (path == "/" || path == "/index.html")) {
+    sendHeaders(c, 200, "text/html", INDEX_HTML_GZ_LEN, true);
+    for (size_t i = 0; i < INDEX_HTML_GZ_LEN; i += 1024) {
+      size_t len = min((size_t)1024, INDEX_HTML_GZ_LEN - i);
+      c.write(INDEX_HTML_GZ + i, len);
+    }
+  } else if (method == "POST" && path == "/cmd") {
+    String body;
+    while (contentLength-- > 0 && c.connected() && millis() - start < 1500) {
+      if (c.available()) body += (char)c.read(); else { delay(1); contentLength++; }
+    }
+    Serial.print("[cmd] "); Serial.println(body);
+    sendHeaders(c, 204, "text/plain", 0, false);
+  } else if (method == "OPTIONS") {
+    sendHeaders(c, 204, "text/plain", 0, false);
+  } else {
+    const char* msg = "not found";
+    sendHeaders(c, 404, "text/plain", strlen(msg), false);
+    c.print(msg);
+  }
+  c.flush();
+  delay(1);
+  c.stop();
+}
+
+// ================================================================ SERIAL COMMANDS
+void handleSerial() {
+  if (!Serial.available()) return;
+  char c = Serial.read();
+  switch (c) {
+    case 'd': verbose = !verbose; Serial.println(verbose ? "[dbg] verbose ON" : "[dbg] verbose OFF"); break;
+#if SOURCE == SOURCE_MODBUS
+    case 's': scanBus(32);  break;
+    case 'S': scanBus(247); break;
+    case 'r': dumpRegisters(false); break;
+    case 'R': dumpRegisters(true);  break;
+    case 'w': writeCommand(); break;
+    case 'p': printStatus(); break;
+#endif
+    case 'h': case '?':
+      Serial.println("commands: d = verbose on/off"
+#if SOURCE == SOURCE_MODBUS
+                     ", s = scan addr 1-32, S = scan 1-247, r = dump meter registers, R = dump temp-sensor registers, p = status,"
+                     " w <addr> <register> <value> = write one holding register (fn 06), e.g. w 1 256 2"
+#endif
+      );
+      break;
+    default: break;                                   // ignore newlines etc.
+  }
+}
+
+// ================================================================ SETUP / LOOP
+void setup() {
+  Serial.begin(115200);
+  uint32_t t0 = millis(); while (!Serial && millis() - t0 < 3000) {}   // don't hang without USB
+  Serial.println("\nEVR Remote Voltmeter — Opta firmware " + String(FW_VERSION));
+  pinMode(LED_D0, OUTPUT);
+
+  measurementSetup();
+
+  if (WiFi.status() == WL_NO_MODULE) {
+    Serial.println("[wifi] Wi-Fi module not responding. Run the WiFiFirmwareUpdater example once (see README).");
+    while (true) { digitalWrite(LED_D0, !digitalRead(LED_D0)); delay(200); }
+  }
+  WiFi.config(IPAddress(192, 168, 4, 1));
+  wifiStatus = WiFi.beginAP(AP_SSID, AP_PASS);
+  if (wifiStatus != WL_AP_LISTENING) {
+    Serial.println("[wifi] Creating access point failed.");
+    while (true) { digitalWrite(LED_D0, !digitalRead(LED_D0)); delay(200); }
+  }
+  delay(1000);
+  server.begin();
+  Serial.print("[wifi] AP \""); Serial.print(AP_SSID); Serial.print("\" up at http://"); Serial.println(WiFi.localIP());
+  digitalWrite(LED_D0, HIGH);                                            // LED 1 on = AP running
+  randomSeed(analogRead(A7));
+  Serial.println("type h + Enter for serial commands");
+}
+
+void loop() {
+  measurementTick();                                  // Modbus: one meter per pass
+
+  int s = WiFi.status();
+  if (s != wifiStatus) {
+    wifiStatus = s;
+    Serial.println(s == WL_AP_CONNECTED ? "[wifi] device joined" : "[wifi] no devices connected");
+  }
+
+  WiFiClient client = server.available();
+  if (client) handleClient(client);
+
+  handleSerial();
+}
