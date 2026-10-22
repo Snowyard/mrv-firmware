@@ -1,0 +1,569 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#1c2428">
+<title>Remote Voltmeter</title>
+<!--
+  ELEC 491 · Group 208 · Remote Voltmeter HMI  (rev 0.3 — 8 channels, "light grid on slate bezel")
+
+  Single-file HMI. Lives in the ESP32's flash and is served to the technician's
+  phone/tablet over the unit's own Wi-Fi access point. No frameworks, no external
+  assets — everything the page needs is in this file.
+
+  DATA SOURCES
+    "sim"  — built-in simulator (default when opened from disk). Generates 8
+             plausible channels with occasional stale / fuse / dropout / over-range
+             events so the page can be developed and demoed without hardware.
+    "ws"   — WebSocket to the unit (/ws): the unit pushes each message to every viewer. Force with ?src=ws
+    "poll" — HTTP polling of GET /data at 5 Hz (fallback). Force with ?src=poll
+    Served from a unit: tries ws first; if it has not opened within 2.5 s, falls back to poll.
+    The header pill shows which one is in use: LIVE · WS or LIVE · HTTP.
+
+  MESSAGE CONTRACT  (unit → page, JSON, sent ~5 Hz)
+    {
+      "t":   123456,              // unit uptime in ms (monotonic)
+      "unit": { "batt": 87, "temp": 31.5, "fw": "0.1.0" },   // optional
+      "ch": [                     // exactly 8 entries, index = channel-1 (one per meter)
+        { "v": 239.6,             // true-RMS volts (null if not measurable)
+          "hz": 60.0,             // measured frequency (optional)
+          "f": 0 },               // fault code: 0 ok, 1 fuse open, 2 over-range, 3 adc fault
+        ...
+      ]
+    }
+  Page → unit (JSON):  { "cmd": "reset_minmax" }   (others TBD)  — over the WebSocket, or POST /cmd
+
+  CHANNEL STATES (as shown on the tile)
+    OK     green  — live reading above the OPEN threshold
+    OPEN   amber  — live reading, but below OPEN_V (circuit de-energized / not connected).
+                    Still a LIVE measurement; the unit is actively confirming ~0 V.
+    LOW/HIGH red  — live reading outside the technician-set alarm band
+    FUSE / OVER / ADC  red — the unit reports it cannot measure this channel
+    STALE  grey   — no update for > 1.5 s. The number shown is HISTORY, not a reading.
+    Link lost (no message > 2 s) → banner, every channel STALE.
+  A frozen reading must never look live.
+
+  HOLD freezes what is displayed (for reading a value out loud / photographing);
+  data keeps flowing to the log underneath. The pill turns amber while held.
+-->
+<style>
+  :root{
+    --page:#161d21; --bezel:#27333a; --bezel-2:#2f3d45; --bezel-line:#3a4a53;
+    --card:#f6f4ef; --card-line:#e2ded5; --ink:#1b1b1b; --ink-2:#4a4a4a; --ink-3:#7a7a76;
+    --on-bezel:#e8ebe8; --on-bezel-2:#a9b3b8;
+    --ok:#2e9e5b; --open:#b5651d; --alarm:#c8372d; --stale:#8a8f92; --accent:#2b6f8f; --accent-ink:#ffffff; --alert:#e2a43a;
+    --spark:#5aa87a;
+    --tap:44px;
+  }
+  *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+  html,body{height:100%}
+  body{margin:0;background:var(--page);color:var(--on-bezel);font:15px/1.4 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;
+       padding-block:14px;padding-inline:max(14px,env(safe-area-inset-left)) max(14px,env(safe-area-inset-right));
+       -webkit-user-select:none;user-select:none}
+  .mono{font-family:"IBM Plex Mono","SF Mono",Menlo,Consolas,"Roboto Mono","DejaVu Sans Mono",monospace;font-variant-numeric:tabular-nums}
+
+  .bezel{background:var(--bezel);border-radius:14px;padding:18px 20px 12px;max-width:1800px;margin:0 auto}
+  @media (max-width:640px){.bezel{padding:14px 12px 10px;border-radius:10px}}
+
+  /* header */
+  header{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:16px}
+  header h1{font-size:22px;margin:0;font-weight:700;letter-spacing:-.01em;color:#fff}
+  .pill{display:inline-flex;align-items:center;gap:7px;padding:5px 12px;border-radius:999px;font-size:12px;font-weight:600;background:var(--bezel-2);color:var(--on-bezel);letter-spacing:.04em}
+  .pill .dot{width:8px;height:8px;border-radius:50%;background:var(--on-bezel-2)}
+  .pill.ok .dot,.pill.sim .dot{background:var(--ok)} .pill.bad .dot{background:var(--alarm)} .pill.hold{background:#5a4416;color:#ffd58a} .pill.hold .dot{background:var(--alert)}
+  .spacer{flex:1}
+  .actions{display:flex;gap:8px;flex-wrap:wrap}
+  .btn{min-height:40px;padding:0 14px;border:1px solid var(--card-line);background:var(--card);color:var(--ink);border-radius:8px;font:inherit;font-weight:700;font-size:14px;cursor:pointer}
+  .btn:active{filter:brightness(.95)} .btn:focus-visible{outline:2px solid #9cd0ea;outline-offset:2px}
+  .btn.primary{background:var(--accent);border-color:var(--accent);color:var(--accent-ink)}
+  .btn.on{background:#ffd58a;border-color:#ffd58a}
+  .btn.ghost{background:transparent;color:var(--on-bezel);border-color:var(--bezel-line)}
+  .btn.danger{color:var(--alarm)}
+  @media (max-width:640px){header h1{font-size:19px} header .actions{width:100%} header .actions .btn{flex:1 1 auto;white-space:nowrap;min-height:var(--tap);padding:0 10px;font-size:13px}}
+
+  /* banner */
+  #banner{display:none;margin:0 0 12px;padding:10px 14px;border-radius:8px;background:#4a1f1b;color:#ffd6d2;font-weight:700;border:1px solid #7a2f28;letter-spacing:.02em}
+  #banner.show{display:block}
+
+  /* grid */
+  .grid{display:grid;grid-template-columns:repeat(4,1fr);gap:14px}
+  @media (max-width:1100px){.grid{grid-template-columns:repeat(3,1fr)}}
+  @media (max-width:760px){.grid{grid-template-columns:repeat(2,1fr);gap:10px}}
+  .tile{background:var(--card);border:1px solid var(--card-line);border-radius:10px;padding:14px 18px 12px;display:flex;flex-direction:column;gap:6px;cursor:pointer;min-height:150px;position:relative}
+  .tile:focus-visible{outline:2px solid #9cd0ea;outline-offset:2px}
+  .tile .top{display:flex;justify-content:space-between;align-items:center;gap:8px}
+  .tile .chn{font-size:13px;font-weight:700;color:var(--ink);letter-spacing:.08em}
+  .tile .label{font-size:12px;color:var(--ink-2);flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;padding-left:8px}
+  .tile .st{font-size:11px;font-weight:700;letter-spacing:.1em;display:inline-flex;align-items:center;gap:6px;white-space:nowrap}
+  .tile .st::after{content:"";width:7px;height:7px;border-radius:50%;background:currentColor}
+  .tile .val{font-size:44px;font-weight:700;line-height:1;color:var(--ink);margin:2px 0 0;letter-spacing:-.01em}
+  .tile .val small{font-size:16px;font-weight:600;color:var(--ink-2);margin-left:6px;letter-spacing:0}
+  .tile svg{width:100%;height:28px;display:block;margin-top:4px}
+  .tile .spark{fill:none;stroke:var(--spark);stroke-width:1.6;stroke-linejoin:round;stroke-linecap:round}
+  .tile .mm{display:flex;justify-content:space-between;font-size:11px;color:var(--ink-2);letter-spacing:.06em}
+  .tile .mm b{font-weight:700;color:var(--ink);margin-left:4px}
+  /* states */
+  .tile.ok .st{color:var(--ok)}
+  .tile.open .st,.tile.open .val{color:var(--open)} .tile.open .spark{stroke:var(--open);opacity:.6}
+  .tile.fault .st,.tile.fault .val{color:var(--alarm)} .tile.fault .spark{stroke:var(--alarm);opacity:.5}
+  .tile.alarm .st,.tile.alarm .val{color:var(--alarm)} .tile.alarm{border-color:var(--alarm);box-shadow:inset 0 0 0 1px var(--alarm)}
+  .tile.stale{background:#e9e7e2}
+  .tile.stale .st,.tile.stale .val,.tile.stale .chn{color:var(--stale)} .tile.stale .spark{stroke:var(--stale);opacity:.5}
+  .tile.stale .val{text-decoration:line-through;text-decoration-thickness:2px;text-decoration-color:rgba(138,143,146,.6)}
+  @media (max-width:760px){.tile{padding:12px 14px 10px;min-height:132px} .tile .val{font-size:36px} .tile svg{height:22px}}
+  @media (max-width:400px){.tile .val{font-size:31px}}
+
+  /* footer status bar */
+  .foot{margin-top:16px;padding-top:14px;border-top:1px solid var(--bezel-line);display:flex;align-items:center;gap:10px 22px;flex-wrap:wrap;font-size:12px;letter-spacing:.06em;color:var(--on-bezel-2);text-transform:uppercase}
+  .foot b{color:#fff;font-weight:700;display:inline-block;text-align:left;text-transform:none;letter-spacing:0}
+  .foot > span{white-space:nowrap}
+  #stAge{min-width:6.5ch} #stRate{min-width:6.5ch} #stBatt{min-width:4ch} #stTemp{min-width:7.5ch}
+  #alert{margin-left:auto;color:var(--alert);font-weight:700;letter-spacing:.06em}
+  #simCtl{display:none;gap:8px;align-items:center;text-transform:none;letter-spacing:0}
+  #simCtl .btn{min-height:32px;padding:0 10px;font-size:12px}
+
+  /* sheet (channel detail) */
+  .scrim{position:fixed;inset:0;background:rgba(0,0,0,.55);display:none;z-index:10}
+  .scrim.show{display:block}
+  .sheet{position:fixed;left:0;right:0;bottom:0;z-index:11;background:var(--card);color:var(--ink);border-radius:16px 16px 0 0;padding:16px 18px calc(16px + env(safe-area-inset-bottom));transform:translateY(105%);transition:transform .2s ease;max-height:88vh;overflow:auto;max-width:640px;margin:0 auto}
+  .sheet:not(.show){visibility:hidden}
+  .sheet.show{transform:none}
+  @media (prefers-reduced-motion:reduce){.sheet{transition:none}}
+  .sheet h2{margin:0;font-size:14px;letter-spacing:.1em;color:var(--ink-2)}
+  .sheet .big{font-size:44px;font-weight:700;margin:4px 0 10px}
+  .row{display:flex;align-items:center;gap:10px;margin:10px 0}
+  .row label{flex:0 0 120px;color:var(--ink-2);font-size:13px}
+  .row input{flex:1;min-height:var(--tap);border:1px solid #cfcac0;background:#fff;color:var(--ink);border-radius:8px;padding:0 10px;font:inherit;font-size:16px}
+  .row input:focus-visible{outline:2px solid var(--accent)}
+  .kv{display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;margin:10px 0}
+  .kv div{background:#ece9e2;border-radius:8px;padding:8px 10px}
+  .kv .k{font-size:11px;color:var(--ink-3);letter-spacing:.08em;text-transform:uppercase}
+  .kv .v{font-size:18px;font-weight:700;white-space:nowrap}
+  .sheet .actions{margin-top:12px}
+
+  /* log panel */
+  #logwrap{display:none;margin-top:14px;background:var(--card);color:var(--ink);border-radius:10px;padding:12px 16px}
+  #logwrap.show{display:block}
+  #logwrap .hdr{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:8px}
+  #logwrap .hdr h3{margin:0;font-size:15px}
+  #logwrap .hdr span{font-size:12px;color:var(--ink-3)}
+  .tablewrap{overflow-x:auto;max-height:280px;overflow-y:auto;border:1px solid var(--card-line);border-radius:8px;background:#fff}
+  table{border-collapse:collapse;font-size:12px;min-width:920px}
+  th,td{padding:5px 8px;text-align:right;border-bottom:1px solid var(--card-line);white-space:nowrap}
+  th{position:sticky;top:0;background:#ece9e2;color:var(--ink-2);font-weight:700}
+  td:first-child,th:first-child{text-align:left}
+  td.f{color:var(--alarm);font-weight:700} td.s{color:var(--stale)} td.o{color:var(--open)}
+</style>
+</head>
+<body>
+<div class="bezel">
+
+<header>
+  <h1>Remote Voltmeter</h1>
+  <span id="link" class="pill mono"><span class="dot"></span><span id="linktxt">connecting…</span></span>
+  <span class="spacer"></span>
+  <div class="actions">
+    <button class="btn" id="btnHold" aria-pressed="false">Hold</button>
+    <button class="btn" id="btnReset" title="Reset min/max on all channels">Reset min/max</button>
+    <button class="btn" id="btnLog">Log</button>
+    <button class="btn primary" id="btnCsv">Export CSV</button>
+  </div>
+</header>
+
+<div id="banner" class="mono">LINK LOST — READINGS BELOW ARE NOT LIVE</div>
+
+<div class="grid" id="grid"></div>
+
+<section id="logwrap">
+  <div class="hdr">
+    <h3>Session log</h3>
+    <span>1 sample/s · <span id="logCount" class="mono">0</span> rows · newest first</span>
+    <span class="spacer"></span>
+    <button class="btn danger" id="btnLogClear">Clear</button>
+  </div>
+  <div class="tablewrap"><table id="logtbl" class="mono"><thead></thead><tbody></tbody></table></div>
+</section>
+
+<div class="foot mono">
+  <span>Update <b id="stAge">—</b></span>
+  <span>Rate <b id="stRate">—</b></span>
+  <span>Batt <b id="stBatt">—</b></span>
+  <span>Temp <b id="stTemp">—</b></span>
+  <span>FW <b id="stFw">—</b></span>
+  <span id="simCtl">Sim: <button class="btn" id="btnSimFault">inject fault</button> <button class="btn" id="btnSimStale">drop link 3 s</button></span>
+  <span id="alert"></span>
+</div>
+
+</div><!-- /bezel -->
+
+<div class="scrim" id="scrim"></div>
+<div class="sheet" id="sheet" role="dialog" aria-modal="true">
+  <h2 class="mono" id="shTitle">CH 1</h2>
+  <div class="big mono" id="shVal">— V</div>
+  <div class="kv mono">
+    <div><div class="k">Min</div><div class="v" id="shMin">—</div></div>
+    <div><div class="k">Max</div><div class="v" id="shMax">—</div></div>
+    <div><div class="k">Freq</div><div class="v" id="shHz">—</div></div>
+  </div>
+  <div class="row"><label for="inLabel">Label</label><input id="inLabel" maxlength="24" placeholder="e.g. Pump 3 coil"></div>
+  <div class="row"><label for="inLo">Low alarm (V)</label><input id="inLo" type="number" inputmode="decimal" placeholder="off"></div>
+  <div class="row"><label for="inHi">High alarm (V)</label><input id="inHi" type="number" inputmode="decimal" placeholder="off"></div>
+  <div class="actions">
+    <button class="btn primary" id="shSave">Save</button>
+    <button class="btn" id="shResetMM">Reset min/max</button>
+    <span class="spacer"></span>
+    <button class="btn" id="shClose">Close</button>
+  </div>
+</div>
+
+<script>
+/* ---------------------------------------------------------------- config */
+const N = 8;
+const STALE_MS = 1500, LINK_MS = 2000, LOG_PERIOD_MS = 1000, LOG_MAX = 3600; // 1 h at 1 Hz
+const OPEN_V = 5;                // below this a live reading is shown as OPEN (de-energized)
+const HIST = 60;                 // sparkline samples (~12 s at 5 Hz)
+const FAULT = {0:"", 1:"FUSE", 2:"OVER", 3:"ADC"};
+
+/* ---------------------------------------------------------------- state */
+const ch = Array.from({length:N}, (_,i)=>({
+  i, v:null, hz:null, f:0, last:0, min:null, max:null, hist:[],
+  label:"", lo:null, hi:null
+}));
+let lastMsg = 0, rateWindow = [], unit = {};
+let source = null, srcName = "";
+let hold = false, heldSnapshot = null;
+const log = [];
+let lastLogAt = 0;
+
+/* ---------------------------------------------------------------- persistence (per-device, best effort) */
+function loadPrefs(){
+  try{
+    const p = JSON.parse(localStorage.getItem("rv.prefs")||"{}");
+    (p.ch||[]).forEach((c,i)=>{ if(!ch[i]) return; ch[i].label=c.label||""; ch[i].lo=c.lo??null; ch[i].hi=c.hi??null; });
+  }catch(e){}
+}
+function savePrefs(){
+  try{ localStorage.setItem("rv.prefs", JSON.stringify({ch: ch.map(c=>({label:c.label, lo:c.lo, hi:c.hi}))})); }catch(e){}
+}
+
+/* ---------------------------------------------------------------- data in */
+function onMessage(m){
+  const now = performance.now();
+  lastMsg = now;
+  rateWindow.push(now); while(rateWindow.length && now - rateWindow[0] > 5000) rateWindow.shift();
+  if(m.unit) unit = m.unit;
+  if(!Array.isArray(m.ch)) return;
+  for(let i=0;i<N;i++){
+    const d = m.ch[i]; if(!d) continue;
+    const c = ch[i];
+    c.f = d.f|0;
+    if(typeof d.v === "number" && isFinite(d.v) && c.f===0){
+      c.v = d.v; c.last = now;
+      if(c.min===null || d.v<c.min) c.min = d.v;
+      if(c.max===null || d.v>c.max) c.max = d.v;
+      c.hist.push(d.v); if(c.hist.length>HIST) c.hist.shift();
+    } else if(c.f!==0){
+      c.v = (typeof d.v==="number") ? d.v : null; c.last = now;   // fault is still a fresh report
+      c.hist.push(null); if(c.hist.length>HIST) c.hist.shift();
+    }
+    c.hz = (typeof d.hz==="number") ? d.hz : c.hz;
+  }
+  maybeLog(now);
+}
+
+/* Simulator: 8 channels, scripted misbehaviour */
+function makeSim(){
+  const nominal = [120,120,120,120,240,240,120,0];  // CH1-4 & CH7 ≈ 120 V, CH5-6 ≈ 240 V, CH8 open
+  let t0 = performance.now(), timer=null, events = [], linkDropUntil = 0;
+  function inject(kind){ const i = Math.floor(Math.random()*7); events.push({i, kind, until: performance.now() + 4000 + Math.random()*4000}); }
+  function tick(){
+    const now = performance.now();
+    if(now < linkDropUntil) return;
+    if(Math.random() < 0.01) inject(["fuse","drop","over","stale"][Math.floor(Math.random()*4)]);
+    events = events.filter(e=>e.until>now);
+    const msg = { t: Math.round(now - t0), unit:{batt: 86 - ((now-t0)/90000)|0, temp: 31.4 + Math.sin(now/20000)*1.5, fw:"0.1.0-sim"}, ch:[] };
+    for(let i=0;i<N;i++){
+      const ev = events.find(e=>e.i===i);
+      let v = nominal[i] ? nominal[i]*(1 + (Math.random()-0.5)*0.012) + Math.sin(now/3000+i)*0.8 : 0.3*Math.random();
+      let f = 0;
+      if(ev){
+        if(ev.kind==="fuse"){ f=1; v=null; }
+        else if(ev.kind==="drop"){ v = 0.2*Math.random(); }
+        else if(ev.kind==="over"){ f=2; v=null; }
+        else if(ev.kind==="stale"){ msg.ch.push(undefined); continue; }
+      }
+      msg.ch.push({ v: v===null?null:+v.toFixed(1), hz: nominal[i]? +(60 + (Math.random()-0.5)*0.04).toFixed(2) : null, f });
+    }
+    onMessage(msg);
+  }
+  return {
+    name:"simulated",
+    start(){ timer = setInterval(tick, 200); },
+    stop(){ clearInterval(timer); },
+    send(){},
+    injectFault(){ inject(["fuse","drop","over"][Math.floor(Math.random()*3)]); },
+    dropLink(ms){ linkDropUntil = performance.now()+ms; }
+  };
+}
+
+/* WebSocket to the unit */
+function makeWs(host, hooks){
+  hooks = hooks || {};
+  let ws=null, closed=false, retry=null, everOpen=false;
+  const url = `ws://${host}/ws`;
+  function connect(){
+    if(closed) return;
+    try{ ws = new WebSocket(url); }catch(e){ if(!everOpen && hooks.onFail) { hooks.onFail(); return; } retry=setTimeout(connect,1500); return; }
+    ws.onopen = () => { if(!everOpen){ everOpen=true; if(hooks.onOpen) hooks.onOpen(); } };
+    ws.onmessage = e => { try{ onMessage(JSON.parse(e.data)); }catch(err){} };
+    ws.onclose = ws.onerror = () => {
+      ws=null;
+      if(closed) return;
+      if(!everOpen && hooks.onFail){ closed=true; hooks.onFail(); return; }   // never connected → let caller fall back
+      retry=setTimeout(connect,1500);                                         // was working → keep reconnecting
+    };
+  }
+  return {
+    name:"live · ws",
+    start(){ connect(); },
+    stop(){ closed=true; clearTimeout(retry); if(ws){ ws.onclose=ws.onerror=null; ws.close(); } },
+    send(obj){ if(ws && ws.readyState===1) ws.send(JSON.stringify(obj)); }
+  };
+}
+
+/* HTTP polling to the unit (Arduino Opta): GET /data returns the same JSON message */
+function makePoll(host){
+  let timer=null, busy=false;
+  const base = `http://${host}`;
+  async function tick(){
+    if(busy) return; busy=true;
+    const ac = new AbortController(); const to = setTimeout(()=>ac.abort(), 1500);
+    try{ const r = await fetch(base + "/data", {cache:"no-store", signal:ac.signal}); if(r.ok) onMessage(await r.json()); }
+    catch(e){} finally{ clearTimeout(to); busy=false; }
+  }
+  return {
+    name:"live",
+    start(){ timer = setInterval(tick, 200); tick(); },
+    stop(){ clearInterval(timer); },
+    send(obj){ fetch(base + "/cmd", {method:"POST", body: JSON.stringify(obj)}).catch(()=>{}); }
+  };
+}
+
+/* Served from a unit: try the WebSocket first (one connection, unit pushes to every viewer).
+   If it hasn't opened within 2.5 s, fall back to HTTP polling of /data (older firmware). */
+function makeAuto(host){
+  let inner=null, stopped=false, decided=false, timer=null;
+  function usePoll(){
+    if(decided || stopped) return; decided=true; clearTimeout(timer);
+    if(inner) inner.stop();
+    inner = makePoll(host); inner.name = "live · http"; srcName = inner.name; inner.start();
+  }
+  return {
+    name:"live",
+    start(){
+      inner = makeWs(host, {
+        onOpen(){ if(decided) return; decided=true; clearTimeout(timer); srcName = "live · ws"; },
+        onFail(){ usePoll(); }
+      });
+      inner.start();
+      timer = setTimeout(usePoll, 2500);
+    },
+    stop(){ stopped=true; clearTimeout(timer); if(inner) inner.stop(); },
+    send(obj){ if(inner) inner.send(obj); }
+  };
+}
+
+function chooseSource(){
+  const q = new URLSearchParams(location.search);
+  const forced = q.get("src");
+  const host = q.get("host") || location.host;
+  // "served from the unit" = plain http from a private address or a .local name (the unit's own AP).
+  // Anything on https (Vercel, GitHub Pages, etc.) or opened from disk defaults to the simulator.
+  const servedFromUnit = location.protocol === "http:" &&
+    /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)|\.local$/.test(location.hostname);
+  if(forced==="ws")   return makeWs(host);
+  if(forced==="poll") return makePoll(host);
+  if(forced!=="sim" && servedFromUnit) return makeAuto(host);
+  return makeSim();
+}
+
+/* ---------------------------------------------------------------- tiles */
+const grid = document.getElementById("grid");
+const SW = 300, SH = 28;   // sparkline viewBox
+const tiles = ch.map(c=>{
+  const el = document.createElement("div");
+  el.className="tile"; el.tabIndex=0; el.setAttribute("role","button"); el.setAttribute("aria-label",`Channel ${c.i+1}`);
+  el.innerHTML = `<div class="top"><span class="chn mono">CH ${c.i+1}</span><span class="label"></span><span class="st mono"></span></div>
+                  <div class="val mono">—<small>V</small></div>
+                  <svg viewBox="0 0 ${SW} ${SH}" preserveAspectRatio="none" aria-hidden="true"><polyline class="spark" points=""></polyline></svg>
+                  <div class="mm mono"><span>MIN<b class="min">—</b></span><span>MAX<b class="max">—</b></span></div>`;
+  el.addEventListener("click", ()=>openSheet(c.i));
+  el.addEventListener("keydown", e=>{ if(e.key==="Enter"||e.key===" "){ e.preventDefault(); openSheet(c.i);} });
+  grid.appendChild(el);
+  return { el, label: el.querySelector(".label"), st: el.querySelector(".st"), val: el.querySelector(".val"),
+           spark: el.querySelector(".spark"), min: el.querySelector(".min"), max: el.querySelector(".max") };
+});
+
+function fmtV(v){ return v===null||v===undefined ? "—" : (Math.abs(v)<10 ? v.toFixed(2) : v.toFixed(1)); }
+function fmtAge(ms){ return ms<60000 ? `${(ms/1000).toFixed(1)} s` : `${Math.floor(ms/60000)}m ${Math.floor((ms%60000)/1000).toString().padStart(2,"0")}s`; }
+function sparkPoints(hist){
+  const vals = hist.filter(v=>v!==null);
+  if(vals.length<2) return "";
+  let lo = Math.min(...vals), hi = Math.max(...vals);
+  const span = Math.max(hi-lo, Math.max(2, Math.abs(hi)*0.02));   // never over-magnify noise
+  const mid = (hi+lo)/2; lo = mid-span/2; hi = mid+span/2;
+  const n = hist.length, pts=[];
+  for(let k=0;k<n;k++){ const v=hist[k]; if(v===null) continue; const x=(k/Math.max(n-1,1))*SW; const y=SH-2-((v-lo)/(hi-lo))*(SH-4); pts.push(`${x.toFixed(1)},${y.toFixed(1)}`); }
+  return pts.join(" ");
+}
+
+function classify(c, now, linkLost){
+  const age = now - c.last;
+  if(linkLost || c.last===0 || age > STALE_MS) return {cls:"stale", txt: c.last===0 ? "NO DATA" : `STALE ${fmtAge(age)}`};
+  if(c.f) return {cls:"fault", txt: FAULT[c.f] || "FAULT"};
+  if(c.lo!==null && c.v!==null && c.v < c.lo) return {cls:"alarm", txt:"LOW"};
+  if(c.hi!==null && c.v!==null && c.v > c.hi) return {cls:"alarm", txt:"HIGH"};
+  if(c.v!==null && Math.abs(c.v) < OPEN_V) return {cls:"open", txt:"OPEN"};
+  return {cls:"ok", txt:"OK"};
+}
+
+function render(){
+  const now = performance.now();
+  const linkLost = (now - lastMsg) > LINK_MS;
+  document.getElementById("banner").classList.toggle("show", linkLost && lastMsg>0);
+
+  const link = document.getElementById("link");
+  const rate = rateWindow.length>1 ? (rateWindow.length/5).toFixed(1) : null;
+  link.className = "pill mono " + (hold ? "hold" : lastMsg===0 ? "" : linkLost ? "bad" : (srcName==="simulated" ? "sim" : "ok"));
+  document.getElementById("linktxt").textContent = hold ? "HELD" : lastMsg===0 ? "CONNECTING…" : linkLost ? "LINK LOST" : (srcName.toUpperCase() + (rate ? ` · ${rate} Hz` : ""));
+
+  const view = hold && heldSnapshot ? heldSnapshot : ch;
+  const open=[], faults=[], alarms=[], stale=[];
+  for(let i=0;i<N;i++){
+    const c = view[i], t = tiles[i];
+    const s = classify(c, hold ? heldSnapshot.now : now, hold ? heldSnapshot.linkLost : linkLost);
+    t.el.className = "tile " + s.cls;
+    t.st.textContent = s.txt;
+    t.label.textContent = c.label;
+    t.val.innerHTML = `${fmtV(c.v)}<small>V</small>`;
+    t.spark.setAttribute("points", sparkPoints(c.hist));
+    t.min.textContent = fmtV(c.min); t.max.textContent = fmtV(c.max);
+    if(s.cls==="open") open.push(i+1); else if(s.cls==="fault") faults.push(i+1); else if(s.cls==="alarm") alarms.push(i+1); else if(s.cls==="stale") stale.push(i+1);
+  }
+  const parts=[];
+  if(alarms.length) parts.push(`${alarms.length} ALARM${alarms.length>1?"S":""} — CH ${alarms.join(", ")}`);
+  if(faults.length) parts.push(`${faults.length} FAULT${faults.length>1?"S":""} — CH ${faults.join(", ")}`);
+  if(open.length)   parts.push(`${open.length} CHANNEL${open.length>1?"S":""} OPEN — CH ${open.join(", ")}`);
+  if(stale.length && !linkLost) parts.push(`${stale.length} STALE — CH ${stale.join(", ")}`);
+  document.getElementById("alert").textContent = parts.join("   ·   ");
+  document.title = (alarms.length||faults.length ? `(${alarms.length+faults.length}) ` : "") + (linkLost && lastMsg ? "LINK LOST · " : "") + "Remote Voltmeter";
+
+  document.getElementById("stAge").textContent = lastMsg ? fmtAge(now-lastMsg) : "—";
+  document.getElementById("stRate").textContent = rate ? rate+" Hz" : "—";
+  document.getElementById("stBatt").textContent = unit.batt!=null ? unit.batt+"%" : "—";
+  document.getElementById("stTemp").textContent = unit.temp!=null ? unit.temp.toFixed(1)+" °C" : "—";
+  document.getElementById("stFw").textContent = unit.fw || "—";
+  if(sheetOpen!==null) fillSheetLive();
+  requestAnimationFrame(render);
+}
+
+/* ---------------------------------------------------------------- hold */
+document.getElementById("btnHold").addEventListener("click", ()=>{
+  hold = !hold;
+  const b = document.getElementById("btnHold");
+  b.classList.toggle("on", hold); b.setAttribute("aria-pressed", String(hold));
+  heldSnapshot = hold ? Object.assign(ch.map(c=>({...c, hist:c.hist.slice()})), {now: performance.now(), linkLost: (performance.now()-lastMsg)>LINK_MS}) : null;
+});
+
+/* ---------------------------------------------------------------- channel sheet */
+let sheetOpen = null;
+const sheet = document.getElementById("sheet"), scrim = document.getElementById("scrim");
+function openSheet(i){
+  sheetOpen = i; const c = ch[i];
+  document.getElementById("shTitle").textContent = `CH ${i+1}` + (c.label ? ` · ${c.label}` : "");
+  document.getElementById("inLabel").value = c.label;
+  document.getElementById("inLo").value = c.lo ?? "";
+  document.getElementById("inHi").value = c.hi ?? "";
+  fillSheetLive();
+  sheet.classList.add("show"); scrim.classList.add("show");
+}
+function fillSheetLive(){
+  const c = ch[sheetOpen];
+  document.getElementById("shVal").textContent = `${fmtV(c.v)} V`;
+  document.getElementById("shMin").textContent = fmtV(c.min);
+  document.getElementById("shMax").textContent = fmtV(c.max);
+  document.getElementById("shHz").textContent = c.hz!=null ? c.hz.toFixed(1)+" Hz" : "—";
+}
+function closeSheet(){ sheetOpen=null; sheet.classList.remove("show"); scrim.classList.remove("show"); }
+scrim.addEventListener("click", closeSheet);
+document.getElementById("shClose").addEventListener("click", closeSheet);
+document.getElementById("shSave").addEventListener("click", ()=>{
+  const c = ch[sheetOpen];
+  c.label = document.getElementById("inLabel").value.trim();
+  const lo = parseFloat(document.getElementById("inLo").value), hi = parseFloat(document.getElementById("inHi").value);
+  c.lo = isFinite(lo) ? lo : null; c.hi = isFinite(hi) ? hi : null;
+  savePrefs(); closeSheet();
+});
+document.getElementById("shResetMM").addEventListener("click", ()=>{ const c=ch[sheetOpen]; c.min=c.max=null; });
+document.addEventListener("keydown", e=>{ if(e.key==="Escape" && sheetOpen!==null) closeSheet(); });
+
+document.getElementById("btnReset").addEventListener("click", ()=>{ ch.forEach(c=>{c.min=c.max=null;}); source.send({cmd:"reset_minmax"}); });
+
+/* ---------------------------------------------------------------- session log + CSV */
+const logwrap = document.getElementById("logwrap"), tbody = document.querySelector("#logtbl tbody"), thead = document.querySelector("#logtbl thead");
+thead.innerHTML = "<tr><th>Time</th>" + ch.map(c=>`<th>CH${c.i+1}</th>`).join("") + "</tr>";
+function maybeLog(now){
+  if(now - lastLogAt < LOG_PERIOD_MS) return;
+  lastLogAt = now;
+  const row = { iso: new Date().toISOString(), v: ch.map(c=>c.v), f: ch.map(c=>c.f), stale: ch.map(c=> (now-c.last)>STALE_MS || c.last===0) };
+  log.unshift(row); if(log.length>LOG_MAX) log.pop();
+  if(logwrap.classList.contains("show")) renderLogRow(row, true);
+  document.getElementById("logCount").textContent = log.length;
+}
+function renderLogRow(r, prepend){
+  const tr = document.createElement("tr");
+  tr.innerHTML = `<td>${r.iso.slice(11,19)}</td>` + r.v.map((v,i)=>{
+    const cls = r.f[i] ? "f" : (r.stale[i] ? "s" : (v!==null && Math.abs(v)<OPEN_V ? "o" : ""));
+    const txt = r.f[i] ? (FAULT[r.f[i]]||"FAULT") : (r.stale[i] ? "stale" : fmtV(v));
+    return `<td class="${cls}">${txt}</td>`;
+  }).join("");
+  if(prepend){ tbody.prepend(tr); if(tbody.children.length>300) tbody.lastChild.remove(); } else tbody.appendChild(tr);
+}
+document.getElementById("btnLog").addEventListener("click", ()=>{
+  const show = !logwrap.classList.contains("show");
+  logwrap.classList.toggle("show", show);
+  if(show){ tbody.innerHTML=""; log.slice(0,300).forEach(r=>renderLogRow(r,false)); }
+});
+document.getElementById("btnLogClear").addEventListener("click", ()=>{ log.length=0; tbody.innerHTML=""; document.getElementById("logCount").textContent=0; });
+document.getElementById("btnCsv").addEventListener("click", ()=>{
+  const head = ["timestamp_iso", ...ch.map(c=>`ch${c.i+1}_v`), ...ch.map(c=>`ch${c.i+1}_status`)];
+  const lines = [head.join(",")];
+  for(let k=log.length-1;k>=0;k--){
+    const r = log[k];
+    const vals = r.v.map((v,i)=> (r.f[i]||r.stale[i]||v===null) ? "" : v.toFixed(1));
+    const st   = r.v.map((v,i)=> r.stale[i] ? "stale" : (r.f[i] ? (FAULT[r.f[i]]||"fault").toLowerCase() : (v!==null && Math.abs(v)<OPEN_V ? "open" : "ok")));
+    lines.push([r.iso, ...vals, ...st].join(","));
+  }
+  lines.push(["# labels", ...ch.map(c=>`"${(c.label||`CH ${c.i+1}`).replace(/"/g,'""')}"`)].join(","));
+  const blob = new Blob([lines.join("\n")], {type:"text/csv"});
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = `voltmeter_${new Date().toISOString().replace(/[:.]/g,"-").slice(0,19)}.csv`;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(()=>URL.revokeObjectURL(a.href), 2000);
+});
+
+/* ---------------------------------------------------------------- boot */
+loadPrefs();
+source = chooseSource(); srcName = source.name;
+if(srcName==="simulated"){
+  document.getElementById("simCtl").style.display="inline-flex";
+  document.getElementById("btnSimFault").addEventListener("click", ()=>source.injectFault());
+  document.getElementById("btnSimStale").addEventListener("click", ()=>source.dropLink(3000));
+}
+source.start();
+requestAnimationFrame(render);
+</script>
+</body>
+</html>
