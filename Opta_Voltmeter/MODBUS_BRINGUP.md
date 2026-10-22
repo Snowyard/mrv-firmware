@@ -2,6 +2,34 @@
 
 Firmware rev 0.2.1. The Opta is the Modbus **master**. Today's bus has two **slaves**: one QEED voltmeter (CH1) and one temperature sensor. Later, eight QEEDs, one per channel. The Opta asks one device at a time for its voltage register, puts the answer on that channel's tile, and moves to the next device. Wi-Fi, the HMI page and the JSON are unchanged.
 
+## 0. Today's devices (already filled in)
+
+**QEED QE-POWER-M** (from the product manual, Rev. A.1)
+
+| Item | Value | In the code |
+|---|---|---|
+| Address / baud / framing | **1 / 9600 / 8N1** (defaults) | `METER_ADDR = {1,…}`, `MB_BAUD`, `MB_FRAMING` |
+| DIP switches | DIP1 = **1**, DIP2 = **0** forces address 1 @ 9600 regardless of memory — use this for today | — |
+| Function code | **03** only (holding registers) | `HOLDING_REGISTERS` |
+| RMS voltage | 40359 → physical **358**, 32-bit float, LSW first | `REG_VOLTS = {358, …, F32, true, 1.0}` |
+| Frequency | 40425 → physical **424**, same format | `REG_HZ = {424, …}` |
+| RS-485 terminals | **10 = A+**, **9 = B−** (8 = common) | wire + to +, − to −; swap if no reply |
+| Supply | 10–40 V DC | the 24 V supply |
+| Refresh | every **50 cycles** by default ≈ 0.83 s at 60 Hz (reg 40024, adjustable) | — |
+
+**Rookin temperature/humidity transmitter** — register table not yet confirmed (check the slip in the box or the Amazon listing images). The code assumes the most common pattern for these sensors: **function 04, register 1 = temperature × 10**. Verify with `R`.
+
+### The address clash — do this first
+
+Both devices almost certainly ship as **address 1**. On the same bus they would answer together and corrupt every reply. So:
+
+1. Connect **only the temperature sensor** to the Opta. Press `s` — it should show `FOUND addr 1`.
+2. Find its "device address" register in its manual (commonly 0x0100 / 256 or 0x07D0 / 2000 on these sensors).
+3. Type `w 1 <that register> 2` + Enter → `OK`. Power-cycle the sensor; `s` should now show `FOUND addr 2`.
+4. Now connect the QEED too. `s` should find **1 and 2**.
+
+(The QEED's own address is register 40003 → physical 2, but it also needs a flash-save command afterwards, so it is easier to leave the QEED at 1 and move the sensor.)
+
 ## 1. Before you upload: fill in the CONFIG block
 
 Open `Opta_Voltmeter.ino` and set the lines marked `← CHECK`. Get the values from whoever built the protoboard (or the meter's Modbus manual).
@@ -43,7 +71,7 @@ Every device on the bus needs a **unique address**, and both devices may ship as
 2. **`s` — scan** addresses 1–32. Expect `FOUND addr 1  raw 0x…`. Nothing found → check baud/framing, swap A/B, check the protoboard's address. (`S` scans 1–247, takes ~40 s.)
 3. **`r` — register dump** of the meter; **`R`** — the same for the temperature sensor. Find the register that tracks the voltage (or temperature), set `REG_VOLTS` / `REG_TEMP` to it and re-upload.
 4. **`d` — verbose.** Every poll prints `raw 0x…  → 240.5 V`. Check the decoded value against a handheld meter or the protoboard's own reading. Wrong by ×10/×100 → fix `scale`. Nonsense for a 32-bit type → toggle `swap`.
-5. **`p` — status table.** OK / miss counts per channel. A healthy link shows misses at or near 0.
+5. **`w <addr> <reg> <value>`** writes one register (used for re-addressing). **`p` — status table.** OK / miss counts per channel. A healthy link shows misses at or near 0.
 6. Temperature appears in the HMI footer as **TEMP**; it shows "—" if the sensor hasn't answered for 5 s.
 7. Join **EVR-Voltmeter** (password `voltmeter1`), open **http://192.168.4.1**. CH1 shows the live reading; channels with address 0 show "—".
 8. **Fault test:** unplug the RS-485 pair. Within about a second CH1 goes grey (STALE), then shows the not-responding fault. Plug back in; it recovers on its own.

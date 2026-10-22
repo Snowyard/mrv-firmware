@@ -71,12 +71,12 @@ static const RegDef REG_HZ    = { 424, HOLDING_REGISTERS, F32, true, 1.0f };    
 
 // ---- Temperature sensor on the same RS-485 bus (optional). -------------------------------------
 //      Must have its OWN address (different from every meter) and the same baud / framing.
-// Rookin RS-485 temperature/humidity transmitter. NOT YET VERIFIED — no register table in hand.
-//   Likely ships as address 1 (same as the QEED!) → re-address it to 2 BEFORE putting both on the bus
-//   (see MODBUS_BRINGUP.md, "w" command). Placeholder below = the most common pattern for these
-//   sensors: function 04, register 0x0001 = temperature x10 (signed). Confirm with the 'R' dump.
-static const uint8_t TEMP_ADDR = 2;                                                 // ← CHECK; 0 = no sensor
-static const RegDef  REG_TEMP  = { 0x0001, INPUT_REGISTERS, S16, false, 0.1f };     // ← CHECK (215 → 21.5 °C)
+// XY-MD02 temperature/humidity transmitter (Rookin). Function 04 (input registers), 8N1, 9600 default.
+//   reg 0x0001 = temperature x10, signed (215 → 21.5 °C, -52 → -5.2 °C);  reg 0x0002 = humidity x10 (%RH).
+//   Address: factory 1 (same as the QEED!). This board has no DIP switch: write holding reg 257 (0x0101).
+//   Baud: factory 9600 → leave it, matches the QEED.
+static const uint8_t TEMP_ADDR = 2;                                                 // set once with: w 1 257 2 ; 0 = no sensor
+static const RegDef  REG_TEMP  = { 0x0001, INPUT_REGISTERS, S16, false, 0.1f };     // XY-MD02 temperature
 static const uint32_t TEMP_STALE_MS = 5000;   // no good temperature reply for this long → show "—"
 
 // ---- Spacing between bus transactions (Felix: "poll the QEED, short delay, then poll the temp sensor").
@@ -99,6 +99,8 @@ float unitTemp = NAN;            // °C from the temperature sensor; NAN = none 
 WiFiServer server(80);
 int wifiStatus = WL_IDLE_STATUS;
 bool verbose = false;
+uint8_t plotMode = 0;            // 0 off, 1 = temperature, 2 = CH1 volts  (Arduino IDE Serial Plotter)
+static const uint32_t PLOT_INTERVAL_MS = 500;
 
 // ================================================================ MEASUREMENT: SIM
 #if SOURCE == SOURCE_SIM
@@ -247,16 +249,38 @@ void measurementSetup() {
 void measurementTick() { pollNext(); }
 
 // ---- serial bring-up tools -------------------------------------------------------------------
+// Probe one address. Returns 1 = answered with data, 2 = answered with a Modbus exception
+// (device is there but doesn't have that register), 0 = no answer.
+int probe(int a, int table, int reg, long& raw) {
+  if (ModbusRTUClient.requestFrom(a, table, reg, 1) == 1) { raw = ModbusRTUClient.read(); return 1; }
+  const char* e = ModbusRTUClient.lastError();
+  if (e && (strstr(e, "Illegal") || strstr(e, "illegal") || strstr(e, "exception") || strstr(e, "Slave device"))) return 2;
+  return 0;
+}
+
+// Scan tries BOTH register types we use: the QEED's voltage register (holding 358) and the
+// XY-MD02's temperature register (input 1). Any answer — even an error reply — means a device is there.
 void scanBus(int maxAddr) {
-  Serial.print("[scan] addresses 1-"); Serial.print(maxAddr); Serial.println(" (one register at the volts address)...");
+  Serial.print("[scan] addresses 1-"); Serial.print(maxAddr); Serial.println(" ...");
   int found = 0;
   for (int a = 1; a <= maxAddr; a++) {
-    if (ModbusRTUClient.requestFrom(a, REG_VOLTS.table, max((int32_t)0, REG_VOLTS.addr), 1) == 1) {
-      Serial.print("  FOUND addr "); Serial.print(a); Serial.print("  raw 0x"); Serial.println(ModbusRTUClient.read(), HEX);
+    long raw = 0;
+    int r = probe(a, REG_TEMP.table, max((int32_t)0, REG_TEMP.addr), raw);
+    const char* what = "answers temperature register";
+    if (r != 1) {
+      long raw2 = 0;
+      int r2 = probe(a, REG_VOLTS.table, max((int32_t)0, REG_VOLTS.addr), raw2);
+      if (r2 == 1) { r = 1; raw = raw2; what = "answers voltage register"; }
+      else if (r2 == 2 || r == 2) { r = 2; what = "answered (error reply: register not on this device)"; }
+    }
+    if (r) {
+      Serial.print("  FOUND addr "); Serial.print(a); Serial.print("  "); Serial.print(what);
+      if (r == 1) { Serial.print("  raw 0x"); Serial.print(raw, HEX); Serial.print(" ("); Serial.print(raw); Serial.print(")"); }
+      Serial.println();
       found++;
     }
   }
-  if (!found) Serial.println("  nothing answered — check baud/framing, swap A/B, check the device's address");
+  if (!found) Serial.println("  nothing answered — swap A/B, check sensor power (V+/V-), check baud 9600 8N1");
   Serial.println("[scan] done");
 }
 
@@ -407,6 +431,8 @@ void handleSerial() {
   char c = Serial.read();
   switch (c) {
     case 'd': verbose = !verbose; Serial.println(verbose ? "[dbg] verbose ON" : "[dbg] verbose OFF"); break;
+    case 'g': plotMode = (plotMode == 1) ? 0 : 1; verbose = false; Serial.println(plotMode ? "[plot] temperature ON (open Tools > Serial Plotter)" : "[plot] OFF"); break;
+    case 'G': plotMode = (plotMode == 2) ? 0 : 2; verbose = false; Serial.println(plotMode ? "[plot] CH1 volts ON (open Tools > Serial Plotter)" : "[plot] OFF"); break;
 #if SOURCE == SOURCE_MODBUS
     case 's': scanBus(32);  break;
     case 'S': scanBus(247); break;
@@ -416,7 +442,7 @@ void handleSerial() {
     case 'p': printStatus(); break;
 #endif
     case 'h': case '?':
-      Serial.println("commands: d = verbose on/off"
+      Serial.println("commands: d = verbose on/off, g = plot temperature, G = plot CH1 volts"
 #if SOURCE == SOURCE_MODBUS
                      ", s = scan addr 1-32, S = scan 1-247, r = dump meter registers, R = dump temp-sensor registers, p = status,"
                      " w <addr> <register> <value> = write one holding register (fn 06), e.g. w 1 256 2"
@@ -424,6 +450,22 @@ void handleSerial() {
       );
       break;
     default: break;                                   // ignore newlines etc.
+  }
+}
+
+// ================================================================ PLOTTER OUTPUT
+// Serial Plotter format: "Label:value" pairs on one line. Plots the latest reading every 0.5 s;
+// if the device stops answering (temp stale > 5 s, or CH1 missing), the line stops instead of flat-lining.
+void plotTick() {
+  static uint32_t last = 0;
+  if (!plotMode || millis() - last < PLOT_INTERVAL_MS) return;
+  last = millis();
+  if (plotMode == 1) {
+    if (isnan(unitTemp)) return;
+    Serial.print("TempC:"); Serial.println(unitTemp, 1);
+  } else {
+    if (!ch[0].report || isnan(ch[0].v)) return;
+    Serial.print("CH1_V:"); Serial.println(ch[0].v, 1);
   }
 }
 
@@ -467,4 +509,5 @@ void loop() {
   if (client) handleClient(client);
 
   handleSerial();
+  plotTick();
 }
