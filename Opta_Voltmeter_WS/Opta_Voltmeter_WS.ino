@@ -4,7 +4,8 @@
 
   What this does
     1. Starts a Wi-Fi access point:  SSID "EVR-Voltmeter", password "voltmeter1", IP 192.168.4.1
-    2. Serves the HMI page (gzipped, from index_html.h) at  http://192.168.4.1/
+    2. Serves the HMI pages (gzipped): full 8-channel view at  http://192.168.4.1/
+       and the simple CH1 + temperature bench view at  http://192.168.4.1/simple
     3. WebSocket at  ws://192.168.4.1/ws : pushes the channel JSON to every connected viewer
        5 times a second (up to 5 viewers at once). Commands from the page arrive on the same socket.
     4. Fallback: GET /data returns the same JSON (older pages / debugging); POST /cmd accepts commands.
@@ -20,14 +21,15 @@
   See MODBUS_BRINGUP.md for wiring and the serial test commands. No extra library needed for WebSockets.
 
   Message contract (must match the comment block at the top of the HMI file):
-    { "t": <uptime ms>, "unit": {"batt":null,"temp":21.4,"fw":"opta-0.3.0"},   (temp null = no sensor / no reading)
+    { "t": <uptime ms>, "unit": {"batt":null,"temp":21.4,"fw":"opta-0.3.7"},   (temp null = no sensor / no reading)
       "ch": [ {"v":120.4,"hz":60.0,"f":0}, ... 8 entries ... ] }
     f: 0 ok, 1 fuse open, 2 over-range, 3 meter/ADC not responding.  v may be null.
     A channel entry of null = "no fresh reading this time" → the page greys it to STALE after 1.5 s.
 */
 
 #include <WiFi.h>
-#include "index_html.h"
+#include "index_html.h"     // full 8-channel HMI  →  http://192.168.4.1/
+#include "simple_html.h"    // CH1 + temperature  →  http://192.168.4.1/simple
 
 // ================================================================ CONFIG
 #define SOURCE_SIM     0
@@ -37,7 +39,7 @@
 
 static const char* AP_SSID    = "EVR-Voltmeter";
 static const char* AP_PASS    = "voltmeter1";        // at least 8 characters
-static const char* FW_VERSION = "opta-0.3.0";
+static const char* FW_VERSION = "opta-0.3.7";
 static const int N = 8;
 
 #if SOURCE == SOURCE_MODBUS
@@ -100,6 +102,11 @@ float unitTemp = NAN;            // °C from the temperature sensor; NAN = none 
 WiFiServer server(80);
 int wifiStatus = WL_IDLE_STATUS;
 bool verbose = false;
+// 'T' timing printout: every CH1 poll with the time since 'T' was typed (like 'd' plus a timestamp).
+bool timingMode = false;
+bool timingStart = false;                // true until the first reading after 'T' (prints the header)
+uint32_t timingT0 = 0;                   // millis() when 'T' was typed: the clock starts here and never resets
+void timingReport(float v, uint32_t now);
 
 // WebSocket viewers (see WEBSOCKETS section)
 static const int      WS_MAX       = 5;
@@ -111,8 +118,13 @@ WsConn ws[WS_MAX];
 int  wsCount();
 void wsAccept(WiFiClient& c, const String& key);
 void wsService();
-uint8_t plotMode = 0;            // 0 off, 1 = temperature, 2 = CH1 volts  (Arduino IDE Serial Plotter)
+uint8_t plotMode = 0;            // 0 off, 1 = temperature, 2 = CH1 volts, 3 = CH1 stabilisation  (Arduino IDE Serial Plotter)
 static const uint32_t PLOT_INTERVAL_MS = 500;
+// 'B' stabilisation plot: CH1 volts, zoomed around its settled value, with the ±band of the latency-test rule drawn as two lines.
+float stabTarget = 120.0f;                    // settled CH1 value (V); set by 'B' (current reading) or 'B <volts>'
+static const float    STAB_BAND_PCT = 0.5f;   // band half-width, % of target (0.6 V at 120 V)
+static const float    STAB_CLAMP_X  = 5.0f;   // voltage trace is held within settled ± 5 × band (117–123 V at 120 V) so the band stays visible
+static const uint32_t STAB_PLOT_MS  = 100;    // 10 points per second
 
 // ================================================================ MEASUREMENT: SIM
 #if SOURCE == SOURCE_SIM
@@ -187,6 +199,7 @@ void pollMeter(int i) {
     s.ok++; s.streak = 0; s.lastOkMs = millis();
     if (v > OVER_RANGE_V) ch[i] = { NAN, NAN, 2, true };
     else                  ch[i] = { v, okH ? hz : NAN, 0, true };
+    if (i == 0 && timingMode) timingReport(v, s.lastOkMs);
     if (verbose) {
       Serial.print("[mb] CH"); Serial.print(i + 1); Serial.print(" addr "); Serial.print(id);
       Serial.print("  raw 0x"); Serial.print(rv[0], HEX);
@@ -201,6 +214,7 @@ void pollMeter(int i) {
     // One miss: send nothing for this channel (page goes STALE if it persists).
     // FAIL_LIMIT misses in a row: report "meter not responding".
     ch[i] = (s.streak >= FAIL_LIMIT) ? Channel{ NAN, NAN, 3, true } : Channel{ ch[i].v, ch[i].hz, ch[i].f, false };
+    if (i == 0 && timingMode) timingReport(NAN, millis());
     if (verbose) { Serial.print("[mb] CH"); Serial.print(i + 1); Serial.print(" addr "); Serial.print(id);
                    Serial.print("  MISS ("); Serial.print(s.lastErr); Serial.println(")"); }
   }
@@ -549,6 +563,12 @@ void handleClient(WiFiClient& c) {
     size_t n = buildMessage(buf, sizeof buf);
     sendHeaders(c, 200, "application/json", n, false);
     c.write((const uint8_t*)buf, n);
+  } else if (method == "GET" && (path == "/simple" || path == "/simple.html")) {
+    sendHeaders(c, 200, "text/html", SIMPLE_HTML_GZ_LEN, true);
+    for (size_t i = 0; i < SIMPLE_HTML_GZ_LEN; i += 1024) {
+      size_t len = min((size_t)1024, SIMPLE_HTML_GZ_LEN - i);
+      c.write(SIMPLE_HTML_GZ + i, len);
+    }
   } else if (method == "GET" && (path == "/" || path == "/index.html")) {
     sendHeaders(c, 200, "text/html", INDEX_HTML_GZ_LEN, true);
     for (size_t i = 0; i < INDEX_HTML_GZ_LEN; i += 1024) {
@@ -581,8 +601,11 @@ void handleSerial() {
   char c = Serial.read();
   switch (c) {
     case 'd': verbose = !verbose; Serial.println(verbose ? "[dbg] verbose ON" : "[dbg] verbose OFF"); break;
-    case 'g': plotMode = (plotMode == 1) ? 0 : 1; verbose = false; Serial.println(plotMode ? "[plot] temperature ON (open Tools > Serial Plotter)" : "[plot] OFF"); break;
-    case 'G': plotMode = (plotMode == 2) ? 0 : 2; verbose = false; Serial.println(plotMode ? "[plot] CH1 volts ON (open Tools > Serial Plotter)" : "[plot] OFF"); break;
+    case 'g': plotMode = (plotMode == 1) ? 0 : 1; verbose = false; timingMode = false; Serial.println(plotMode ? "[plot] temperature ON (open Tools > Serial Plotter)" : "[plot] OFF"); break;
+    case 'G': plotMode = (plotMode == 2) ? 0 : 2; verbose = false; timingMode = false; Serial.println(plotMode ? "[plot] CH1 volts ON (open Tools > Serial Plotter)" : "[plot] OFF"); break;
+    case 'B': stabCommand(); break;
+    case 'T': timingMode = !timingMode; timingStart = true; timingT0 = millis(); verbose = false; plotMode = 0;
+              Serial.println(timingMode ? "[time] ON: printing every CH1 poll with the time since T was typed" : "[time] OFF"); break;
 #if SOURCE == SOURCE_MODBUS
     case 's': scanBus(32);  break;
     case 'S': scanBus(247); break;
@@ -592,7 +615,9 @@ void handleSerial() {
     case 'p': printStatus(); break;
 #endif
     case 'h': case '?':
-      Serial.println("commands: d = verbose on/off, g = plot temperature, G = plot CH1 volts"
+      Serial.println("commands: d = verbose on/off, g = plot temperature, G = plot CH1 volts,"
+                     " B = plot CH1 stabilisation (settled value = current reading; B 120.3 sets it; B again = off),"
+                     " T = print every CH1 poll with the time since T was typed"
 #if SOURCE == SOURCE_MODBUS
                      ", s = scan addr 1-32, S = scan 1-247, r = dump meter registers, R = dump temp-sensor registers, p = status,"
                      " w <addr> <register> <value> = write one holding register (fn 06), e.g. w 1 256 2"
@@ -603,13 +628,65 @@ void handleSerial() {
   }
 }
 
+// ================================================================ TIMING PRINTOUT ('T')
+// Like 'd', but only CH1 and with a timestamp: one line for EVERY poll of the meter (repeats included),
+// with the time since 'T' was typed. A poll with no reply prints MISS.
+//      time        CH1
+//      0.000 s   118.37 V
+//      0.102 s   118.37 V
+//      0.205 s      MISS
+void timingReport(float v, uint32_t now) {
+  if (timingStart) { Serial.println("    time        CH1"); timingStart = false; }
+  char line[40];
+  if (isnan(v)) snprintf(line, sizeof line, "%8.3f s      MISS", (int32_t)(now - timingT0) / 1000.0f);
+  else          snprintf(line, sizeof line, "%8.3f s  %8.2f V", (int32_t)(now - timingT0) / 1000.0f, v);
+  Serial.println(line);
+}
+
 // ================================================================ PLOTTER OUTPUT
+// "B"          → stabilisation plot ON, settled value = the current CH1 reading (apply the voltage, let it settle, then type B)
+// "B 120.35"   → stabilisation plot ON with that settled value
+// "B" while ON → OFF
+void stabCommand() {
+  String line = Serial.readStringUntil('\n'); line.trim();
+  if (line.length() == 0 && plotMode == 3) { plotMode = 0; Serial.println("[plot] OFF"); return; }
+  if (line.length() > 0) {
+    float t = line.toFloat();
+    if (t <= 0) { Serial.println("[plot] usage: B  or  B <settled volts>, e.g. B 120.3"); return; }
+    stabTarget = t;
+  } else if (ch[0].report && !isnan(ch[0].v) && ch[0].v > 5.0f) {
+    stabTarget = ch[0].v;
+  } else {
+    Serial.print("[plot] no live CH1 reading above 5 V, using the last settled value ");
+    Serial.print(stabTarget, 2); Serial.println(" V");
+  }
+  plotMode = 3; verbose = false; timingMode = false;
+  Serial.print("[plot] CH1 stabilisation ON: settled value "); Serial.print(stabTarget, 2);
+  Serial.print(" V, band ±"); Serial.print(stabTarget * STAB_BAND_PCT / 100.0f, 2);
+  Serial.println(" V (open Tools > Serial Plotter)");
+}
+
 // Serial Plotter format: "Label:value" pairs on one line. Plots the latest reading every 0.5 s;
 // if the device stops answering (temp stale > 5 s, or CH1 missing), the line stops instead of flat-lining.
 void plotTick() {
   static uint32_t last = 0;
-  if (!plotMode || millis() - last < PLOT_INTERVAL_MS) return;
+  if (!plotMode || millis() - last < (plotMode == 3 ? STAB_PLOT_MS : PLOT_INTERVAL_MS)) return;
   last = millis();
+  if (plotMode == 3) {
+    // CH1_V = the CH1 voltage. Between the Upper/Lower lines = inside the band.
+    // The plot is zoomed to settled ± 5 × band: while the voltage is off or still rising, the trace sits
+    // pinned at the bottom edge, then climbs into the band.
+    if (!ch[0].report || isnan(ch[0].v)) return;
+    const float band = stabTarget * STAB_BAND_PCT / 100.0f;
+    const float lo = stabTarget - band * STAB_CLAMP_X, hi = stabTarget + band * STAB_CLAMP_X;
+    float v = ch[0].v;
+    if (v < lo) v = lo;
+    if (v > hi) v = hi;
+    Serial.print("CH1_V:"); Serial.print(v, 2);
+    Serial.print(",Upper_band:"); Serial.print(stabTarget + band, 2);
+    Serial.print(",Lower_band:"); Serial.println(stabTarget - band, 2);
+    return;
+  }
   if (plotMode == 1) {
     if (isnan(unitTemp)) return;
     Serial.print("TempC:"); Serial.println(unitTemp, 1);

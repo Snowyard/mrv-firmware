@@ -1,0 +1,264 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#1c2428">
+<title>Remote Voltmeter — CH1 + Temp</title>
+<!--
+  ELEC 491 · Group 208 · Remote Voltmeter — SIMPLE HMI, NO GRAPH (CH1 voltage + temperature)
+
+  Bench page for the current test bus: one QEED QE-POWER-M on CH1 and one XY-MD02 temperature sensor.
+  Same data as the full 8-channel HMI — it just shows CH1 and the unit's temperature, larger, with a
+  2-minute trend for each so a heat / cool test is visible at a glance.
+
+  DATA SOURCES (same as the full HMI)
+    served from the unit (http://192.168.4.1/simple) → WebSocket /ws first, falls back to polling /data
+    opened from disk / any https host → built-in simulator
+    force with ?src=ws | ?src=poll | ?src=sim   and   &host=192.168.4.1
+
+  MESSAGE CONTRACT (unit → page):
+    { "t":…, "unit":{"temp":24.9,…}, "ch":[ {"v":120.4,"hz":60.0,"f":0}, … ] }
+    Uses ch[0] and unit.temp only. f: 0 ok, 1 fuse, 2 over-range, 3 meter not responding.
+
+  A reading older than 1.5 s (voltage) / 5 s (temperature) is shown as STALE, never as live.
+-->
+<style>
+  :root{
+    --page:#161d21; --bezel:#27333a; --bezel-line:#3a4a53;
+    --card:#f6f4ef; --card-line:#e2ded5; --ink:#1b1b1b; --ink-2:#4a4a4a; --ink-3:#7a7a76;
+    --on-bezel:#e8ebe8; --on-bezel-2:#a9b3b8;
+    --ok:#2e9e5b; --open:#b5651d; --alarm:#c8372d; --stale:#8a8f92; --accent:#2b6f8f; --temp:#c05a2b;
+  }
+  *{box-sizing:border-box}
+  html,body{height:100%}
+  body{margin:0;background:var(--page);color:var(--on-bezel);font:15px/1.4 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;
+       padding:14px max(14px,env(safe-area-inset-right)) 14px max(14px,env(safe-area-inset-left))}
+  .mono{font-family:"IBM Plex Mono","SF Mono",Menlo,Consolas,"Roboto Mono",monospace;font-variant-numeric:tabular-nums}
+  .bezel{background:var(--bezel);border-radius:14px;padding:18px 20px 14px;max-width:1200px;margin:0 auto}
+  header{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:16px}
+  h1{margin:0;font-size:21px;font-weight:700;letter-spacing:-.01em;color:#fff}
+  h1 small{font-weight:500;color:var(--on-bezel-2);font-size:14px;margin-left:6px}
+  .pill{display:inline-flex;align-items:center;gap:8px;padding:6px 12px;border-radius:999px;background:#1d272c;color:var(--on-bezel);font-size:12.5px;letter-spacing:.08em;text-transform:uppercase}
+  .pill .dot{width:9px;height:9px;border-radius:50%;background:var(--stale)}
+  .pill.ok .dot{background:var(--ok)} .pill.bad{background:#4a1c19;color:#ffb4ac} .pill.bad .dot{background:var(--alarm)}
+  .spacer{flex:1}
+  .btn{min-height:40px;padding:0 16px;border-radius:9px;border:0;background:var(--card);color:var(--ink);font:600 14px/1 inherit;cursor:pointer}
+
+  .banner{display:none;margin:-4px 0 14px;padding:10px 14px;border-radius:9px;background:#4a1c19;color:#ffd6d1;font-weight:600}
+  .banner.show{display:block}
+
+  .grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+  @media (max-width:760px){.grid{grid-template-columns:1fr}}
+  .card{background:var(--card);color:var(--ink);border-radius:12px;padding:16px 18px 14px;position:relative;transition:opacity .2s}
+  .card.stale{opacity:.55}
+  .top{display:flex;align-items:center;gap:10px}
+  .tag{font:700 14px/1 "IBM Plex Mono","SF Mono",Menlo,Consolas,monospace;letter-spacing:.1em}
+  .sub{color:var(--ink-3);font-size:13px}
+  .st{margin-left:auto;font:700 12.5px/1 "IBM Plex Mono","SF Mono",Menlo,Consolas,monospace;letter-spacing:.1em;display:flex;align-items:center;gap:7px}
+  .st::after{content:"";width:10px;height:10px;border-radius:50%;background:currentColor}
+  .st.ok{color:var(--ok)} .st.open{color:var(--open)} .st.alarm{color:var(--alarm)} .st.stale{color:var(--stale)}
+  .val{font-size:clamp(64px,11vw,120px);font-weight:700;line-height:1;margin:14px 0 4px;letter-spacing:-.02em}
+  .val small{font-size:.32em;font-weight:600;color:var(--ink-2);margin-left:8px;letter-spacing:0}
+  .val.open{color:var(--open)} .val.alarm{color:var(--alarm)}
+  .meta{display:flex;gap:18px;flex-wrap:wrap;color:var(--ink-2);font-size:14px;margin-bottom:2px}
+  .meta b{color:var(--ink);font-weight:600}
+  canvas{display:block;width:100%;height:120px;background:#fbfaf7;border:1px solid var(--card-line);border-radius:8px}
+  .axis{display:flex;justify-content:space-between;color:var(--ink-3);font-size:11px;margin-top:4px}
+
+  .foot{margin-top:14px;padding-top:12px;border-top:1px solid var(--bezel-line);display:flex;gap:10px 22px;flex-wrap:wrap;font-size:12px;letter-spacing:.06em;color:var(--on-bezel-2);text-transform:uppercase}
+  .foot b{color:var(--on-bezel);font-weight:600}
+  .foot a{color:var(--on-bezel);}
+</style>
+</head>
+<body>
+<div class="bezel">
+  <header>
+    <h1>Remote Voltmeter <small>CH1 + temperature</small></h1>
+    <span class="pill mono" id="link"><span class="dot"></span><span id="linktxt">CONNECTING…</span></span>
+    <span class="spacer"></span>
+    <button class="btn" id="btnReset" title="Reset min/max on this page">Reset min/max</button>
+  </header>
+  <div class="banner" id="banner">LINK LOST — no data from the unit for more than 2 s. Readings below are history, not live.</div>
+
+  <div class="grid">
+    <section class="card" id="cardV">
+      <div class="top"><span class="tag">CH 1</span><span class="sub">QE-POWER-M · addr 1</span><span class="st" id="stV">—</span></div>
+      <div class="val mono" id="valV">—<small>V</small></div>
+      <div class="meta mono"><span>FREQ <b id="hz">—</b></span><span>MIN <b id="minV">—</b></span><span>MAX <b id="maxV">—</b></span><span>AGE <b id="ageV">—</b></span></div>
+    </section>
+
+    <section class="card" id="cardT">
+      <div class="top"><span class="tag">TEMP</span><span class="sub">XY-MD02 · addr 2</span><span class="st" id="stT">—</span></div>
+      <div class="val mono" id="valT">—<small>°C</small></div>
+      <div class="meta mono"><span>MIN <b id="minT">—</b></span><span>MAX <b id="maxT">—</b></span><span>CHANGE (60 s) <b id="dT">—</b></span><span>AGE <b id="ageT">—</b></span></div>
+    </section>
+  </div>
+
+  <div class="foot mono">
+    <span>Update <b id="age">—</b></span><span>Rate <b id="rate">—</b></span><span>FW <b id="fw">—</b></span>
+    <span class="spacer"></span><a href="/" id="fullLink">Full 8-channel view</a>
+  </div>
+</div>
+
+<script>
+const STALE_V_MS = 1500, STALE_T_MS = 5000, LINK_MS = 2000, OPEN_V = 5, WINDOW_MS = 120000;
+const V = { v:null, hz:null, f:0, last:0, min:null, max:null, hist:[] };   // hist: [t, value]
+const T = { v:null, last:0, min:null, max:null, hist:[] };
+let lastMsg = 0, rateWin = [], unit = {}, srcName = "";
+
+/* ---------------------------------------------------------------- data in */
+function push(h, t, v){ h.push([t, v]); while(h.length && t - h[0][0] > WINDOW_MS) h.shift(); }
+function onMessage(m){
+  const now = performance.now();
+  lastMsg = now; rateWin.push(now); while(rateWin.length && now - rateWin[0] > 5000) rateWin.shift();
+  if(m.unit){ unit = m.unit;
+    if(typeof m.unit.temp === "number" && isFinite(m.unit.temp)){
+      T.v = m.unit.temp; T.last = now;
+      if(T.min===null || T.v<T.min) T.min=T.v; if(T.max===null || T.v>T.max) T.max=T.v;
+      push(T.hist, now, T.v);
+    }
+  }
+  const d = Array.isArray(m.ch) ? m.ch[0] : null;
+  if(d){
+    V.f = d.f|0; V.hz = (typeof d.hz==="number") ? d.hz : V.hz;
+    if(typeof d.v==="number" && isFinite(d.v) && V.f===0){
+      V.v = d.v; V.last = now;
+      if(V.min===null || d.v<V.min) V.min=d.v; if(V.max===null || d.v>V.max) V.max=d.v;
+      push(V.hist, now, d.v);
+    } else if(V.f!==0){ V.v = null; V.last = now; push(V.hist, now, null); }
+  }
+}
+
+/* ---------------------------------------------------------------- sources */
+function makeSim(){
+  let t0 = performance.now(), timer=null;
+  return { name:"simulated",
+    start(){ timer = setInterval(()=>{
+      const now = performance.now(), s=(now-t0)/1000;
+      const temp = 24.5 + 2.5*Math.max(0, Math.sin(s/25)) + (Math.random()-0.5)*0.1;   // slow "hand on sensor" bumps
+      onMessage({ t:Math.round(now-t0), unit:{temp:+temp.toFixed(1), fw:"sim"},
+                  ch:[{ v:+(120 + Math.sin(s/3)*0.8 + (Math.random()-0.5)*0.6).toFixed(1), hz:+(60+(Math.random()-0.5)*0.04).toFixed(2), f:0 }] });
+    }, 200); },
+    stop(){ clearInterval(timer); }, send(){} };
+}
+function makeWs(host, hooks){
+  hooks = hooks || {};
+  let ws=null, closed=false, retry=null, everOpen=false;
+  function connect(){
+    if(closed) return;
+    try{ ws = new WebSocket(`ws://${host}/ws`); }catch(e){ if(!everOpen && hooks.onFail){ hooks.onFail(); return; } retry=setTimeout(connect,1500); return; }
+    ws.onopen = () => { if(!everOpen){ everOpen=true; if(hooks.onOpen) hooks.onOpen(); } };
+    ws.onmessage = e => { try{ onMessage(JSON.parse(e.data)); }catch(err){} };
+    ws.onclose = ws.onerror = () => { ws=null; if(closed) return;
+      if(!everOpen && hooks.onFail){ closed=true; hooks.onFail(); return; }
+      retry=setTimeout(connect,1500); };
+  }
+  return { name:"live · ws", start(){ connect(); },
+    stop(){ closed=true; clearTimeout(retry); if(ws){ ws.onclose=ws.onerror=null; ws.close(); } },
+    send(obj){ if(ws && ws.readyState===1) ws.send(JSON.stringify(obj)); } };
+}
+function makePoll(host){
+  let timer=null, busy=false;
+  async function tick(){
+    if(busy) return; busy=true;
+    const ac = new AbortController(); const to = setTimeout(()=>ac.abort(), 1500);
+    try{ const r = await fetch(`http://${host}/data`, {cache:"no-store", signal:ac.signal}); if(r.ok) onMessage(await r.json()); }
+    catch(e){} finally{ clearTimeout(to); busy=false; }
+  }
+  return { name:"live · http", start(){ timer=setInterval(tick,200); tick(); }, stop(){ clearInterval(timer); }, send(){} };
+}
+function makeAuto(host){
+  let inner=null, decided=false, timer=null;
+  function usePoll(){ if(decided) return; decided=true; clearTimeout(timer); if(inner) inner.stop(); inner=makePoll(host); srcName=inner.name; inner.start(); }
+  return { name:"live", start(){
+      inner = makeWs(host, { onOpen(){ if(decided) return; decided=true; clearTimeout(timer); srcName="live · ws"; }, onFail(){ usePoll(); } });
+      inner.start(); timer = setTimeout(usePoll, 2500);
+    }, stop(){ if(inner) inner.stop(); }, send(o){ if(inner) inner.send(o); } };
+}
+function chooseSource(){
+  const q = new URLSearchParams(location.search), forced = q.get("src"), host = q.get("host") || location.host;
+  const fromUnit = location.protocol === "http:" && /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)|\.local$/.test(location.hostname);
+  if(forced==="ws") return makeWs(host);
+  if(forced==="poll") return makePoll(host);
+  if(forced!=="sim" && fromUnit) return makeAuto(host);
+  return makeSim();
+}
+
+/* ---------------------------------------------------------------- drawing */
+function drawPlot(canvas, hist, color, now, fmt){
+  const dpr = window.devicePixelRatio || 1, w = canvas.clientWidth, h = canvas.clientHeight;
+  if(canvas.width !== w*dpr || canvas.height !== h*dpr){ canvas.width = w*dpr; canvas.height = h*dpr; }
+  const g = canvas.getContext("2d"); g.setTransform(dpr,0,0,dpr,0,0); g.clearRect(0,0,w,h);
+  const pts = hist.filter(p=>p[1]!==null);
+  if(pts.length < 2) return "";
+  let lo = Math.min(...pts.map(p=>p[1])), hi = Math.max(...pts.map(p=>p[1]));
+  const minSpan = fmt.minSpan; if(hi - lo < minSpan){ const c=(hi+lo)/2; lo=c-minSpan/2; hi=c+minSpan/2; }
+  const pad = (hi-lo)*0.12; lo-=pad; hi+=pad;
+  const X = t => w - (now - t)/WINDOW_MS * w, Y = v => h - 8 - (v-lo)/(hi-lo)*(h-16);
+  g.strokeStyle = "#e6e2d9"; g.lineWidth = 1;                                     // light gridlines
+  for(let i=1;i<4;i++){ const y = Math.round(h*i/4)+.5; g.beginPath(); g.moveTo(0,y); g.lineTo(w,y); g.stroke(); }
+  g.strokeStyle = color; g.lineWidth = 2; g.lineJoin = "round"; g.beginPath();
+  let pen=false;
+  for(const [t,v] of hist){ if(v===null){ pen=false; continue; } const x=X(t), y=Y(v); if(!pen){ g.moveTo(x,y); pen=true; } else g.lineTo(x,y); }
+  g.stroke();
+  const [lt, lv] = pts[pts.length-1]; g.fillStyle = color; g.beginPath(); g.arc(X(lt), Y(lv), 3.5, 0, 7); g.fill();
+  return `${fmt.f(lo+pad)} – ${fmt.f(hi-pad)}`;
+}
+
+const $ = id => document.getElementById(id);
+function ageText(ms){ return ms < 1000 ? (ms/1000).toFixed(1)+" s" : ms < 60000 ? Math.round(ms/1000)+" s" : Math.round(ms/60000)+" min"; }
+function setState(el, cls, text){ el.className = "st " + cls; el.textContent = text; }
+
+function render(){
+  const now = performance.now();
+  const linkLost = lastMsg && now - lastMsg > LINK_MS;
+  $("banner").classList.toggle("show", !!linkLost);
+  const rate = rateWin.length > 1 ? ((rateWin.length-1) / ((rateWin[rateWin.length-1]-rateWin[0])/1000)).toFixed(1) : "";
+  $("link").className = "pill mono " + (lastMsg===0 ? "" : linkLost ? "bad" : "ok");
+  $("linktxt").textContent = lastMsg===0 ? "CONNECTING…" : linkLost ? "LINK LOST" : (srcName.toUpperCase() + (rate ? ` · ${rate} Hz` : ""));
+  $("age").textContent = lastMsg ? ageText(now-lastMsg) : "—";
+  $("rate").textContent = rate ? rate+" Hz" : "—";
+  $("fw").textContent = unit.fw || "—";
+
+  // ---- CH1 voltage
+  const vStale = !V.last || now - V.last > STALE_V_MS;
+  $("cardV").classList.toggle("stale", vStale && !!V.last);
+  const valV = $("valV");
+  if(!V.last){ setState($("stV"),"stale","WAITING"); valV.className="val mono"; valV.innerHTML = "—<small>V</small>"; }
+  else if(vStale){ setState($("stV"),"stale","STALE"); valV.className="val mono"; }
+  else if(V.f===1){ setState($("stV"),"alarm","FUSE"); valV.className="val mono alarm"; valV.innerHTML="FUSE"; }
+  else if(V.f===2){ setState($("stV"),"alarm","OVER"); valV.className="val mono alarm"; valV.innerHTML="OVER"; }
+  else if(V.f===3){ setState($("stV"),"alarm","NO METER"); valV.className="val mono alarm"; valV.innerHTML="—<small>V</small>"; }
+  else if(V.v < OPEN_V){ setState($("stV"),"open","OPEN"); valV.className="val mono open"; valV.innerHTML = V.v.toFixed(2)+"<small>V</small>"; }
+  else { setState($("stV"),"ok","LIVE"); valV.className="val mono"; valV.innerHTML = V.v.toFixed(1)+"<small>V</small>"; }
+  $("hz").textContent = (!vStale && V.hz!=null && V.v>=OPEN_V) ? V.hz.toFixed(2)+" Hz" : "—";
+  $("minV").textContent = V.min!=null ? V.min.toFixed(1) : "—";
+  $("maxV").textContent = V.max!=null ? V.max.toFixed(1) : "—";
+  $("ageV").textContent = V.last ? ageText(now-V.last) : "—";
+
+
+  // ---- temperature
+  const tStale = !T.last || now - T.last > STALE_T_MS;
+  $("cardT").classList.toggle("stale", tStale && !!T.last);
+  const valT = $("valT");
+  if(!T.last){ setState($("stT"),"stale","WAITING"); valT.innerHTML = "—<small>°C</small>"; }
+  else if(tStale){ setState($("stT"),"stale","STALE"); }
+  else { setState($("stT"),"ok","LIVE"); valT.innerHTML = T.v.toFixed(1)+"<small>°C</small>"; }
+  $("minT").textContent = T.min!=null ? T.min.toFixed(1) : "—";
+  $("maxT").textContent = T.max!=null ? T.max.toFixed(1) : "—";
+  $("ageT").textContent = T.last ? ageText(now-T.last) : "—";
+  const old = T.hist.find(p => now - p[0] <= 60000);
+  if(old && !tStale){ const d = T.v - old[1]; $("dT").textContent = (d>=0?"+":"") + d.toFixed(1) + " °C"; } else $("dT").textContent = "—";
+
+
+  requestAnimationFrame(render);
+}
+
+$("btnReset").onclick = () => { V.min=V.max=null; T.min=T.max=null; };
+if(location.protocol !== "http:") $("fullLink").style.display = "none";
+const source = chooseSource(); srcName = source.name; source.start();
+requestAnimationFrame(render);
+</script>
+</body>
+</html>
