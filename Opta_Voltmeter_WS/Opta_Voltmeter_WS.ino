@@ -1,5 +1,5 @@
 /*
-  EVR Remote Voltmeter — Arduino Opta WiFi firmware, rev 0.3 (Modbus RTU + WebSockets)
+  EVR Remote Voltmeter — Arduino Opta WiFi firmware, rev 0.4 (Modbus RTU + WebSockets)
   ELEC 491 · Group 208 · Bruno — Controls, Communication & HMI
 
   What this does
@@ -7,7 +7,8 @@
     2. Serves the HMI pages (gzipped): full 8-channel view at  http://192.168.4.1/
        and the simple CH1 + temperature bench view at  http://192.168.4.1/simple
     3. WebSocket at  ws://192.168.4.1/ws : pushes the channel JSON to every connected viewer
-       5 times a second (up to 5 viewers at once). Commands from the page arrive on the same socket.
+       the moment a meter has a new reading, and at least 5 times a second (up to 5 viewers at once).
+       Commands from the page arrive on the same socket.
     4. Fallback: GET /data returns the same JSON (older pages / debugging); POST /cmd accepts commands.
 
   Where the numbers come from (set SOURCE below)
@@ -21,8 +22,9 @@
   See MODBUS_BRINGUP.md for wiring and the serial test commands. No extra library needed for WebSockets.
 
   Message contract (must match the comment block at the top of the HMI file):
-    { "t": <uptime ms>, "unit": {"batt":null,"temp":21.4,"fw":"opta-0.3.7"},   (temp null = no sensor / no reading)
-      "ch": [ {"v":120.4,"hz":60.0,"f":0}, ... 8 entries ... ] }
+    { "t": <uptime ms>, "seq": <new CH1 readings since boot>, "unit": {"batt":null,"temp":21.4,"fw":"opta-0.4.0"},
+      "ch": [ {"v":120.4,"hz":60.0,"f":0}, ... 8 entries ... ] }      (temp null = no sensor / no reading)
+    seq goes up by 1 each time the CH1 meter produces a NEW value (not on repeated polls of the same value).
     f: 0 ok, 1 fuse open, 2 over-range, 3 meter/ADC not responding.  v may be null.
     A channel entry of null = "no fresh reading this time" → the page greys it to STALE after 1.5 s.
 */
@@ -39,7 +41,17 @@
 
 static const char* AP_SSID    = "EVR-Voltmeter";
 static const char* AP_PASS    = "voltmeter1";        // at least 8 characters
-static const char* FW_VERSION = "opta-0.3.7";
+// ---- LATENCY TEST BUILD -------------------------------------------------------------------------
+//  0 = normal product firmware.  1 = latency-test build: adds the "wire c" stable output, the
+//  fast-poll option and test status lines. Everything else (Modbus, stable rule, WebSocket) is the
+//  same code in both builds, so the test measures the product. The version line shows "-test".
+#define LATENCY_TEST 0
+
+#if LATENCY_TEST
+static const char* FW_VERSION = "opta-0.4.0-test";
+#else
+static const char* FW_VERSION = "opta-0.4.0";
+#endif
 static const int N = 8;
 
 #if SOURCE == SOURCE_MODBUS
@@ -85,8 +97,36 @@ static const uint32_t TEMP_STALE_MS = 5000;   // no good temperature reply for t
 // ---- Spacing between bus transactions (Felix: "poll the QEED, short delay, then poll the temp sensor").
 static const uint32_t MB_GAP_MS = 20;         // ← raise to 50–100 if a slow device misses replies
 
+// ---- QEED measurement window, written to every fitted meter at start-up (register 40024 → 23). ---
+//      The meter averages this many mains cycles into each RMS reading: 50 (default) = 0.83 s per new
+//      reading at 60 Hz, 12 = 0.2 s, 6 = 0.1 s. Shorter = faster but noisier. The meter does NOT save
+//      this through a power cycle, which is why the Opta writes it on every boot.
+//      0 = leave whatever the meter has (its default is 50).
+static const uint16_t QEED_WINDOW_CYCLES = 0;
+
 static const float   OVER_RANGE_V = 300.0f;   // above this → OVER on the tile
 static const uint8_t FAIL_LIMIT   = 3;        // this many misses in a row → "meter not responding" (f:3)
+#endif
+
+// ---- Stable-reading rule (shared with the GIGA test program; keep both identical) ---------------
+//      CH1 is "stable" when its last 3 NEW readings are all above STABLE_MIN_V and all within
+//      ±STABLE_BAND_PCT of their own average. Centred on the readings themselves, so mains drift
+//      (117.9–120.6 V seen on the bench) doesn't matter. Below OFF_V counts as "voltage off".
+static const float STABLE_MIN_V    = 100.0f;
+static const float STABLE_BAND_PCT = 0.5f;
+static const float OFF_V           = 5.0f;
+
+#if LATENCY_TEST
+// ---- Latency-test wiring --------------------------------------------------------------------------
+//      Wire c: an Opta relay output closes the moment CH1 becomes stable and opens when CH1 drops
+//      below OFF_V. The relay contacts must switch the LAB COMPUTER's own low-voltage logic signal,
+//      never mains. Opta relay outputs are D0…D3 (front-panel outputs 1…4); LED_D0 is used for "AP up".
+static const int  TEST_C_PIN     = D3;          // ← relay output 4 (ask Felix which one he wires)
+static const int  TEST_C_LED     = LED_D3;      // status LED next to that output mirrors it
+//      Fast poll: skip the frequency and temperature reads so CH1 is read about every 40 ms instead
+//      of every ~134 ms. Only matters at short measurement windows (12 cycles or fewer).
+static const bool TEST_FAST_POLL = true;
+static const uint32_t TEST_MB_GAP_MS = 10;
 #endif
 
 #if SOURCE == SOURCE_ANALOG
@@ -108,9 +148,16 @@ bool timingStart = false;                // true until the first reading after '
 uint32_t timingT0 = 0;                   // millis() when 'T' was typed: the clock starts here and never resets
 void timingReport(float v, uint32_t now);
 
+uint32_t ch1Seq = 0;             // number of NEW CH1 readings since boot (sent as "seq")
+bool wsPushNow = false;          // a meter produced a new value → push to viewers immediately
+#if LATENCY_TEST
+void testOnCh1(float v, bool newReading, uint32_t now);
+#endif
+
 // WebSocket viewers (see WEBSOCKETS section)
 static const int      WS_MAX       = 5;
-static const uint32_t WS_PUSH_MS   = 200;        // 5 Hz, same rate the page used to poll
+static const uint32_t WS_PUSH_MS   = 200;        // heartbeat: push at least this often even with no new reading
+static const uint32_t WS_MIN_GAP_MS = 20;        // never push faster than this (protects slow viewers)
 static const uint32_t WS_WRITE_TIMEOUT_MS = 100; // a viewer that can't take a message this fast is dropped
 
 struct WsConn { WiFiClient c; bool used; uint8_t rx[128]; uint8_t rxn; };
@@ -162,6 +209,14 @@ void measurementTick() { static uint32_t last = 0; if (millis() - last >= SAMPLE
 
 // ================================================================ MEASUREMENT: MODBUS RTU
 #if SOURCE == SOURCE_MODBUS
+#if LATENCY_TEST
+static const bool     FAST_POLL  = TEST_FAST_POLL;
+static const uint32_t BUS_GAP_MS = TEST_FAST_POLL ? TEST_MB_GAP_MS : MB_GAP_MS;
+#else
+static const bool     FAST_POLL  = false;          // product build: always read Hz + temperature
+static const uint32_t BUS_GAP_MS = MB_GAP_MS;
+#endif
+
 struct MeterStat { uint32_t ok, miss; uint8_t streak; uint32_t lastOkMs; char lastErr[40]; };
 MeterStat mstat[N];
 
@@ -192,14 +247,22 @@ void pollMeter(int i) {
   float v = NAN, hz = NAN; uint16_t rv[2] = {0, 0}, rh[2] = {0, 0};
   bool okV = readValue(id, REG_VOLTS, v, rv);
   bool okH = true;
-  if (okV && REG_HZ.addr >= 0) { delay(MB_GAP_MS); okH = readValue(id, REG_HZ, hz, rh); }
+  if (okV && REG_HZ.addr >= 0 && !FAST_POLL) { delay(MB_GAP_MS); okH = readValue(id, REG_HZ, hz, rh); }
 
   MeterStat& s = mstat[i];
   if (okV) {
     s.ok++; s.streak = 0; s.lastOkMs = millis();
+    // A changed value = the meter finished a new measurement window (repeated polls return the same value).
+    static float lastV[N] = { NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN };
+    bool fresh = (v != lastV[i]);
+    lastV[i] = v;
+    if (fresh) { wsPushNow = true; if (i == 0) ch1Seq++; }
     if (v > OVER_RANGE_V) ch[i] = { NAN, NAN, 2, true };
     else                  ch[i] = { v, okH ? hz : NAN, 0, true };
     if (i == 0 && timingMode) timingReport(v, s.lastOkMs);
+#if LATENCY_TEST
+    if (i == 0) testOnCh1(v, fresh, s.lastOkMs);
+#endif
     if (verbose) {
       Serial.print("[mb] CH"); Serial.print(i + 1); Serial.print(" addr "); Serial.print(id);
       Serial.print("  raw 0x"); Serial.print(rv[0], HEX);
@@ -215,6 +278,9 @@ void pollMeter(int i) {
     // FAIL_LIMIT misses in a row: report "meter not responding".
     ch[i] = (s.streak >= FAIL_LIMIT) ? Channel{ NAN, NAN, 3, true } : Channel{ ch[i].v, ch[i].hz, ch[i].f, false };
     if (i == 0 && timingMode) timingReport(NAN, millis());
+#if LATENCY_TEST
+    if (i == 0) testOnCh1(NAN, false, millis());
+#endif
     if (verbose) { Serial.print("[mb] CH"); Serial.print(i + 1); Serial.print(" addr "); Serial.print(id);
                    Serial.print("  MISS ("); Serial.print(s.lastErr); Serial.println(")"); }
   }
@@ -243,12 +309,12 @@ void pollTemp() {
 void pollNext() {
   static int slot = -1;
   static uint32_t lastTx = 0;
-  if (millis() - lastTx < MB_GAP_MS) return;          // the "short delay" between devices
+  if (millis() - lastTx < BUS_GAP_MS) return;         // the "short delay" between devices
   for (int tries = 0; tries <= N; tries++) {
     slot = (slot + 1) % (N + 1);
     if (slot < N && METER_ADDR[slot]) { pollMeter(slot); break; }
     if (slot < N) { ch[slot] = { NAN, NAN, 0, false }; continue; }   // not fitted → "—"
-    if (slot == N && TEMP_ADDR)  { pollTemp(); break; }
+    if (slot == N && TEMP_ADDR && !FAST_POLL) { pollTemp(); break; }
   }
   lastTx = millis();
 }
@@ -270,6 +336,17 @@ void measurementSetup() {
                    Serial.print(typeName(REG_TEMP.type)); Serial.print(" x"); Serial.println(REG_TEMP.scale, 4); }
   for (int i = 0; i < N; i++)
     if (TEMP_ADDR && METER_ADDR[i] == TEMP_ADDR) Serial.println("[mb] WARNING: temperature sensor and a meter share the same address — replies will collide");
+  if (QEED_WINDOW_CYCLES) {
+    for (int i = 0; i < N; i++) {
+      if (!METER_ADDR[i]) continue;
+      bool ok = false;
+      for (int tries = 0; tries < 3 && !ok; tries++) { ok = ModbusRTUClient.holdingRegisterWrite(METER_ADDR[i], 23, QEED_WINDOW_CYCLES); if (!ok) delay(100); }
+      Serial.print("[mb] CH"); Serial.print(i + 1); Serial.print(" measurement window := "); Serial.print(QEED_WINDOW_CYCLES);
+      Serial.print(" cycles ("); Serial.print(QEED_WINDOW_CYCLES / 60.0f, 2); Serial.print(" s at 60 Hz)  ");
+      Serial.println(ok ? "OK" : "FAILED (meter keeps its own setting)");
+    }
+  }
+  if (FAST_POLL) Serial.println("[test] fast poll: frequency and temperature reads skipped, CH1 read every ~40 ms");
 }
 
 void measurementTick() { pollNext(); }
@@ -349,6 +426,7 @@ void writeCommand() {
 }
 
 void printStatus() {
+  Serial.print("[status] firmware "); Serial.print(FW_VERSION); Serial.print(", new CH1 readings (seq): "); Serial.println(ch1Seq);
   Serial.print("[status] WebSocket viewers: "); Serial.print(wsCount()); Serial.print("/"); Serial.println(WS_MAX);
   Serial.println("[status] ch  addr   ok    miss  last value        last error");
   for (int i = 0; i < N; i++) {
@@ -374,8 +452,8 @@ void printStatus() {
 size_t buildMessage(char* buf, size_t cap) {
   char t[12];
   if (isnan(unitTemp)) strcpy(t, "null"); else snprintf(t, sizeof t, "%.1f", unitTemp);
-  size_t n = snprintf(buf, cap, "{\"t\":%lu,\"unit\":{\"batt\":null,\"temp\":%s,\"fw\":\"%s\"},\"ch\":[",
-                      (unsigned long)millis(), t, FW_VERSION);
+  size_t n = snprintf(buf, cap, "{\"t\":%lu,\"seq\":%lu,\"unit\":{\"batt\":null,\"temp\":%s,\"fw\":\"%s\"},\"ch\":[",
+                      (unsigned long)millis(), (unsigned long)ch1Seq, t, FW_VERSION);
   for (int i = 0; i < N; i++) {
     if (i) n += snprintf(buf + n, cap - n, ",");
     if (!ch[i].report) { n += snprintf(buf + n, cap - n, "null"); continue; }
@@ -516,7 +594,11 @@ void wsService() {
     if (!ws[i].c.connected()) { wsDrop(i, "disconnected"); continue; }
     wsReceive(i);
   }
-  if (millis() - lastPush >= WS_PUSH_MS) { lastPush = millis(); if (wsCount()) buildAndSend(-1); }
+  uint32_t since = millis() - lastPush;
+  if ((wsPushNow && since >= WS_MIN_GAP_MS) || since >= WS_PUSH_MS) {   // new reading → now; otherwise heartbeat
+    lastPush = millis(); wsPushNow = false;
+    if (wsCount()) buildAndSend(-1);
+  }
 }
 
 // ================================================================ HTTP
@@ -614,6 +696,9 @@ void handleSerial() {
     case 'w': writeCommand(); break;
     case 'p': printStatus(); break;
 #endif
+#if LATENCY_TEST
+    case 'c': testPulseC(); break;
+#endif
     case 'h': case '?':
       Serial.println("commands: d = verbose on/off, g = plot temperature, G = plot CH1 volts,"
                      " B = plot CH1 stabilisation (settled value = current reading; B 120.3 sets it; B again = off),"
@@ -622,11 +707,61 @@ void handleSerial() {
                      ", s = scan addr 1-32, S = scan 1-247, r = dump meter registers, R = dump temp-sensor registers, p = status,"
                      " w <addr> <register> <value> = write one holding register (fn 06), e.g. w 1 256 2"
 #endif
+#if LATENCY_TEST
+                     ", c = close the wire-c output for 1 s (wiring check)"
+#endif
       );
       break;
     default: break;                                   // ignore newlines etc.
   }
 }
+
+// ================================================================ LATENCY TEST ('wire c')
+#if LATENCY_TEST
+// Runs on every CH1 poll. Closes the wire-c relay the first time the stable rule is met after a
+// switch-on, and opens it when CH1 drops below OFF_V (ready for the next trial). A missed poll
+// resets the run of readings but never changes the output.
+static float    tHist[3];
+static uint8_t  tCount = 0;
+static bool     tLatched = false;
+static uint32_t tPulseUntil = 0;
+
+void testSetC(bool on) { digitalWrite(TEST_C_PIN, on ? HIGH : LOW); digitalWrite(TEST_C_LED, on ? HIGH : LOW); }
+
+void testOnCh1(float v, bool newReading, uint32_t now) {
+  if (isnan(v)) { tCount = 0; return; }                         // miss: start the run over
+  if (v < OFF_V) {                                              // voltage off: open c, re-arm
+    if (tLatched) { testSetC(false); Serial.print("[test] off   t="); Serial.print(now); Serial.println(" ms  wire c OPEN"); }
+    tLatched = false; tCount = 0; return;
+  }
+  if (!newReading) return;                                      // same meter sample polled again
+  if (v < STABLE_MIN_V) { tCount = 0; return; }                 // still rising
+  tHist[0] = tHist[1]; tHist[1] = tHist[2]; tHist[2] = v;
+  if (tCount < 3) tCount++;
+  if (tCount < 3 || tLatched) return;
+  float m = (tHist[0] + tHist[1] + tHist[2]) / 3.0f, b = m * STABLE_BAND_PCT / 100.0f;
+  for (int k = 0; k < 3; k++) if (fabsf(tHist[k] - m) > b) return;
+  tLatched = true; testSetC(true);
+  Serial.print("[test] stable t="); Serial.print(now); Serial.print(" ms  V="); Serial.print(m, 2);
+  Serial.print("  seq="); Serial.print(ch1Seq); Serial.println("  wire c CLOSED");
+}
+
+void testPulseC() {                                             // 'c': wiring check, closes c for 1 s
+  testSetC(true); tPulseUntil = millis() + 1000;
+  Serial.println("[test] wire c CLOSED for 1 s (wiring check)");
+}
+
+void testTick() {
+  if (tPulseUntil && (int32_t)(millis() - tPulseUntil) >= 0) { tPulseUntil = 0; if (!tLatched) testSetC(false); Serial.println("[test] wire c OPEN"); }
+}
+
+void testSetup() {
+  pinMode(TEST_C_PIN, OUTPUT); pinMode(TEST_C_LED, OUTPUT); testSetC(false);
+  Serial.print("[test] LATENCY TEST BUILD: wire c on relay output D"); Serial.print(TEST_C_PIN == D0 ? 0 : TEST_C_PIN == D1 ? 1 : TEST_C_PIN == D2 ? 2 : 3);
+  Serial.print(", stable = 3 new readings > "); Serial.print(STABLE_MIN_V, 0); Serial.print(" V within ±");
+  Serial.print(STABLE_BAND_PCT, 1); Serial.println("% of their average");
+}
+#endif
 
 // ================================================================ TIMING PRINTOUT ('T')
 // Like 'd', but only CH1 and with a timestamp: one line for EVERY poll of the meter (repeats included),
@@ -704,6 +839,9 @@ void setup() {
   pinMode(LED_D0, OUTPUT);
 
   measurementSetup();
+#if LATENCY_TEST
+  testSetup();
+#endif
 
   if (WiFi.status() == WL_NO_MODULE) {
     Serial.println("[wifi] Wi-Fi module not responding. Run the WiFiFirmwareUpdater example once (see README).");
@@ -739,4 +877,7 @@ void loop() {
 
   handleSerial();
   plotTick();
+#if LATENCY_TEST
+  testTick();
+#endif
 }

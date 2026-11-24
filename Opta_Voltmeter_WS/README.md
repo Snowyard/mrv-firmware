@@ -1,10 +1,10 @@
-# Opta_Voltmeter_WS — WebSocket version (firmware 0.3.6)
+# Opta_Voltmeter_WS — WebSocket version (firmware 0.4.0)
 
 Same as `../Opta_Voltmeter/` (Modbus QEED + XY-MD02, serial commands, plot mode) **plus** WebSocket push to up to 5 viewers. Wiring and Modbus bring-up: see `../Opta_Voltmeter/MODBUS_BRINGUP.md`.
 
 ## Test
 
-The Opta now pushes readings to every connected viewer over a WebSocket (`ws://192.168.4.1/ws`), 5 times a second, up to **5 viewers**. Nothing to install — it's built into the sketch, and the page is already updated (`index_html.h`).
+The Opta pushes readings to every connected viewer over a WebSocket (`ws://192.168.4.1/ws`) the moment a meter has a new reading, and at least 5 times a second, up to **5 viewers**. Nothing to install — it's built into the sketch, and the page is already updated (`index_html.h`).
 
 Test:
 1. Upload, open http://192.168.4.1. The header pill should read **LIVE · WS · 5.0 Hz** (LIVE · HTTP means it fell back to polling).
@@ -14,6 +14,25 @@ Test:
 5. The "Reset min/max" button now arrives as `[ws] cmd from viewer N: {"cmd":"reset_minmax"}`.
 
 `GET /data` still works as a fallback and for debugging (`http://192.168.4.1/data` in a browser shows the raw JSON).
+
+## What changed in 0.4.0
+
+- **Push on new reading.** WebSocket updates go out as soon as a meter produces a new value (at most every 20 ms), instead of only on the 200 ms timer. Removes up to 200 ms of display delay. The 200 ms push stays as a heartbeat.
+- **`seq` in every message.** Counts new CH1 readings since boot, so a client (the GIGA) can tell a new reading from a repeat. The HMI pages ignore it.
+- **`QEED_WINDOW_CYCLES`** (top of the sketch). If not 0, the Opta writes this measurement window to every meter at boot (the meter forgets `w 1 23 …` when it loses power). 12 = new reading every 0.2 s. Default 0 = leave the meter alone.
+- **Latency-test build** (below). Off by default.
+
+## Latency-test build (`#define LATENCY_TEST 1`)
+
+One switch at the top of the sketch. With it at **1**, the version line reads `opta-0.4.0-test` and the Opta:
+
+- **Drives wire c.** Relay output **D3** (front output 4, setting `TEST_C_PIN`) closes the moment CH1 is stable and opens when CH1 drops below 5 V. The contacts must switch the lab computer's own low-voltage logic signal, never mains. The LED next to it mirrors it.
+- **Uses the shared stable rule:** the last 3 *new* CH1 readings all above 100 V and within ±0.5% of their own average. The GIGA program uses the same rule. Prints `[test] stable t=… ms V=… seq=… wire c CLOSED` and `[test] off … wire c OPEN`.
+- **Fast poll** (`TEST_FAST_POLL`): skips the frequency and temperature reads so CH1 is read about every 40 ms. Set it to `false` to test with the product's normal polling.
+- **`c` command:** closes wire c for 1 s, to check the wiring to the lab computer without any mains connected.
+
+Set it back to **0** before handing the unit over. Check the first Serial Monitor line: `opta-0.4.0` = product, `opta-0.4.0-test` = test build.
+
 
 ## Watching the voltage stabilise (Serial Plotter, `B`)
 
