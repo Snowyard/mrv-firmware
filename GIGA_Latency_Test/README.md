@@ -27,6 +27,58 @@ Needs Opta firmware **opta-0.4.0** or later (uses the `seq` counter). Older firm
 | `a` / `d` | toggle wire a / wire d by hand (idle only) |
 | `s` | status: Wi-Fi, WebSocket, CH1, pins |
 
+## Saving a run to CSV (`tools/giga_log.py`)
+
+Close the Serial Monitor, then in Terminal:
+
+```
+cd ~/Desktop/"CAPSTONE PROJECT"/firmware/tools
+python3 giga_log.py run1.csv 300
+```
+
+It finds the GIGA, sends `n 300` and `g`, and saves two files as the data arrives: **`run1.csv`** (the continuous stream, which also scrolls in the Terminal) and **`run1_trials.csv`** (one summary per trial). It stops at `# done`. **Ctrl+C sends `x` first**, so the relay opens, then exits; trials already logged are kept. It won't overwrite an existing file. Needs `pip3 install pyserial` (already installed for `mrv_log.py`).
+
+## One trial
+
+1. CH1 must read below 5 V for 1 s (relay open).
+2. Random 1–3 s wait.
+3. **Wire a HIGH** → relay closes. Clock starts.
+4. Stable = last 3 *new* readings above 100 V, within ±0.5 % of their average.
+5. **Wire d HIGH**, then wire a LOW (relay opens). No stable reading in 5 s → TIMEOUT.
+6. Wire d LOW after 300 ms → next trial.
+
+## Output (v1.2): continuous stream + trial summaries
+
+While a run is going, the GIGA prints **one line per reading it receives** from the Opta, plus **one line at the exact moment wire a or wire d switches**:
+
+```
+time_s,trial,a,d,ch1_V,seq,new_reading,event
+3.000,1,1,0,119.9,503,1,
+4.600,1,1,1,120.1,505,0,d_on
+```
+
+| Column | Meaning |
+|---|---|
+| `time_s` | seconds since `g` (GIGA clock, ms resolution) |
+| `trial` | trial number |
+| `a`, `d` | wire states at that moment (1 = HIGH) |
+| `ch1_V`, `seq` | CH1 reading and the Opta's new-reading counter (blank voltage = no reading) |
+| `new_reading` | 1 = a new meter reading, 0 = the same reading sent again |
+| `event` | `a_on`, `a_off`, `d_on`, `d_off` at the instant a wire switches; blank for readings |
+
+Each trial also prints one summary line starting `# TRIAL` (header `# TRIALHDR`): `trial,a_high_ms,a_low_ms,d_high_ms,d_low_ms,first_rise_ms,stable_ms,v_settled_V,new_readings,result`. Wire times are GIGA clock (ms); `first_rise_ms` and `stable_ms` are ms after wire a went HIGH. Blank = didn't happen (e.g. wire d on a TIMEOUT).
+
+## Saving a run to CSV (`tools/giga_log.py`)
+
+Close the Serial Monitor, then in Terminal:
+
+```
+cd ~/Desktop/"CAPSTONE PROJECT"/firmware/tools
+python3 giga_log.py run1.csv 300
+```
+
+It finds the GIGA, sends `n 300` and `g`, and saves two files as the data arrives: **`run1.csv`** (the continuous stream, which also scrolls in the Terminal) and **`run1_trials.csv`** (one summary per trial). It stops at `# done`. **Ctrl+C sends `x` first**, so the relay opens, then exits; trials already logged are kept. It won't overwrite an existing file. Needs `pip3 install pyserial` (already installed for `mrv_log.py`).
+
 ## One trial
 
 1. CH1 must read below 5 V for 1 s (relay open).
@@ -38,19 +90,20 @@ Needs Opta firmware **opta-0.4.0** or later (uses the `seq` counter). Older firm
 
 ## Output
 
-Every line that isn't data starts with `#`. Data lines:
+Every line that isn't data starts with `#`. One data line per trial, printed when the trial ends (after wire d goes back LOW):
 
 ```
-trial,t_a_ms,first_rise_ms,stable_ms,v_settled_V,new_readings,result
-1,48211,412,1630,118.82,4,OK
-2,53877,,,,0,TIMEOUT
+trial,a_high_ms,a_low_ms,d_high_ms,d_low_ms,first_rise_ms,stable_ms,v_settled_V,new_readings,result
+1,48211,49841,49841,50141,412,1630,118.82,4,OK
+2,53877,58878,,,,,,0,TIMEOUT
 ```
 
 | Column | Meaning |
 |---|---|
-| `t_a_ms` | GIGA clock when wire a went HIGH |
-| `first_rise_ms` | first reading above 5 V, ms after wire a |
-| `stable_ms` | stable reading received (= wire d), ms after wire a. Includes the relay delay; the lab computer's a/b/c/d edges give the exact split |
+| `a_high_ms` / `a_low_ms` | GIGA clock when wire a went HIGH (relay on) / LOW (relay off) |
+| `d_high_ms` / `d_low_ms` | GIGA clock when wire d went HIGH (stable reading received) / LOW. Blank on a TIMEOUT |
+| `first_rise_ms` | first reading above 5 V, ms after wire a HIGH |
+| `stable_ms` | stable reading received, ms after wire a HIGH (= d_high − a_high, measured at the message). Includes the relay delay; the WT5000 gives the true "voltage on" moment (wire b) |
 | `v_settled_V` | average of the 3 stable readings |
 | `new_readings` | new meter readings seen this trial |
 

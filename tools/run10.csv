@@ -1,0 +1,3 @@
+trial,a_high_ms,a_low_ms,d_high_ms,d_low_ms,first_rise_ms,stable_ms,v_settled_V,new_readings,result
+1,461454,466455,,,1691,,,5,TIMEOUT
+2,470202,475203,,,996,,,5,TIMEOUT

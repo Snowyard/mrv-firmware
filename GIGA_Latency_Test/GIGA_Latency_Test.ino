@@ -15,8 +15,14 @@
          Nothing stable within 5 s → TIMEOUT, wire a LOW.
       6. Wire d back LOW after 300 ms, next trial.
 
-    Each trial prints one CSV line over USB. Every other line starts with '#', so a logger can keep
-    only the CSV lines.
+    While a run is going, the GIGA prints a CONTINUOUS STREAM over USB, one CSV line per reading it
+    receives from the Opta, plus one line at the exact moment wire a or wire d switches:
+        time_s,trial,a,d,ch1_V,seq,new_reading,event
+        12.345,3,1,0,62.3,513,1,            ← a reading (time since "g", wire states at that moment)
+        12.610,3,1,1,119.9,516,1,d_on       ← wire d just went HIGH
+    Each trial also gets a one-line summary starting "# TRIAL" (machine-readable, kept out of the
+    stream). Every non-stream line starts with '#'; tools/giga_log.py saves the stream and the trial
+    summaries to two CSV files.
 
   Serial Monitor: 115200 baud, line ending "Newline". Type a command + Enter:
       g        start the run                      x        abort now (wire a and d LOW)
@@ -40,8 +46,8 @@ static const IPAddress OPTA_IP(192, 168, 4, 1);
 static const uint16_t OPTA_PORT = 80;
 
 // ---- Pins (← confirm with Felix) ----------------------------------------------------------------
-static const int PIN_A = 2;        // wire a: drives the 2N2222 base (through ~470 Ω) AND the lab computer
-static const int PIN_D = 3;        // wire d: "stable reading received" to the lab computer
+static const int PIN_A = A3;        // wire a: drives the 2N2222 base (through ~470 Ω) AND the lab computer
+static const int PIN_D = A5;        // wire d: "stable reading received" to the lab computer
 
 // ---- Stable rule (keep identical to the Opta's STABLE_* settings) ---------------------------------
 static const float STABLE_MIN_V    = 100.0f;   // all 3 readings above this
@@ -83,6 +89,11 @@ uint32_t tA = 0, tRise = 0, tStable = 0, newReadings = 0;
 float    hist[3]; uint8_t histN = 0; float settled = NAN;
 uint32_t nOk = 0, nTimeout = 0; double sumStable = 0;
 bool     manualA = false, manualD = false;
+// wire switch times for the current trial (GIGA clock, ms; 0 = didn't happen) → CSV columns
+uint32_t tAHigh = 0, tALow = 0, tDHigh = 0, tDLow = 0;
+const char* trialResult = "";
+uint32_t runT0 = 0;                  // millis() when "g" was typed: stream times count from here
+bool     aOut = false, dOut = false; // current wire states, shown on every stream line
 
 void enter(State s) { st = s; stEnter = millis(); }
 
@@ -205,12 +216,32 @@ void onMessage(char* msg) {
     if (isnan(v)) Serial.print("--"); else Serial.print(v, 1);
     Serial.print(" V  seq="); Serial.print(curSeq); Serial.println(fresh ? "  (new)" : "");
   }
+  streamLine(now, fresh, "");
   trialOnReading(fresh, now);
 }
 
 // ================================================================ TRIALS
-void setA(bool on) { digitalWrite(PIN_A, on ? HIGH : LOW); }
-void setD(bool on) { digitalWrite(PIN_D, on ? HIGH : LOW); }
+// One stream line: time since "g", trial, wire a, wire d, CH1, seq, new-reading flag, event.
+// Printed for every message from the Opta while a run is going, and at every wire switch.
+void streamLine(uint32_t now, bool fresh, const char* event) {
+  if (st == IDLE) return;
+  char v[12] = "";
+  if (!isnan(curV)) snprintf(v, sizeof v, "%.1f", curV);
+  char line[96];
+  snprintf(line, sizeof line, "%lu.%03lu,%lu,%d,%d,%s,%lu,%d,%s",
+           (unsigned long)((now - runT0) / 1000), (unsigned long)((now - runT0) % 1000),
+           (unsigned long)trial, aOut ? 1 : 0, dOut ? 1 : 0, v, (unsigned long)curSeq, fresh ? 1 : 0, event);
+  Serial.println(line);
+}
+
+void setA(bool on) {
+  digitalWrite(PIN_A, on ? HIGH : LOW);
+  if (on != aOut) { aOut = on; streamLine(millis(), false, on ? "a_on" : "a_off"); }
+}
+void setD(bool on) {
+  digitalWrite(PIN_D, on ? HIGH : LOW);
+  if (on != dOut) { dOut = on; streamLine(millis(), false, on ? "d_on" : "d_off"); }
+}
 
 void abortRun(const char* why) {
   setA(false); setD(false); manualA = manualD = false;
@@ -218,9 +249,14 @@ void abortRun(const char* why) {
   enter(IDLE);
 }
 
+// One CSV line per trial, printed once wire d is back LOW (so all four wire times are known).
+// a_high/a_low/d_high/d_low = GIGA clock (ms) when each wire switched; blank = didn't switch this trial.
 void printCsv(const char* result) {
-  Serial.print(trial); Serial.print(',');
-  Serial.print(tA); Serial.print(',');
+  Serial.print("# TRIAL "); Serial.print(trial); Serial.print(',');
+  Serial.print(tAHigh); Serial.print(',');
+  if (tALow)  Serial.print(tALow);  Serial.print(',');
+  if (tDHigh) Serial.print(tDHigh); Serial.print(',');
+  if (tDLow)  Serial.print(tDLow);  Serial.print(',');
   if (tRise) Serial.print(tRise - tA); Serial.print(',');
   if (tStable) Serial.print(tStable - tA); Serial.print(',');
   if (!isnan(settled)) Serial.print(settled, 2); Serial.print(',');
@@ -248,11 +284,11 @@ void trialOnReading(bool fresh, uint32_t now) {
   float m = (hist[0] + hist[1] + hist[2]) / 3.0f, b = m * STABLE_BAND_PCT / 100.0f;
   for (int k = 0; k < 3; k++) if (fabsf(hist[k] - m) > b) return;
   // stable: END marker first, then open the relay
-  setD(true);
+  setD(true);  tDHigh = millis();
   tStable = now; settled = m;
-  setA(false);
+  setA(false); tALow = millis();
   nOk++; sumStable += (tStable - tA);
-  printCsv("OK");
+  trialResult = "OK";                                     // CSV line printed when wire d goes back LOW
   enter(D_HOLD);
 }
 
@@ -277,24 +313,27 @@ void trialTick() {
     case PRE_WAIT:
       if (now - stEnter >= preWaitMs) {
         histN = 0; newReadings = 0; tRise = 0; tStable = 0; settled = NAN;
+        tALow = tDHigh = tDLow = 0;
         tA = millis();
         setA(true);                                       // START: relay closes, lab computer sees wire a
+        tAHigh = tA;
         enter(WAIT_STABLE);
       }
       break;
 
     case WAIT_STABLE:
       if (now - tA > STABLE_TIMEOUT_MS) {
-        setA(false);
+        setA(false); tALow = millis();
         nTimeout++;
-        printCsv("TIMEOUT");
+        trialResult = "TIMEOUT";
         enter(D_HOLD);                                    // d stays LOW on a timeout
       }
       break;
 
     case D_HOLD:
       if (now - stEnter >= D_HOLD_MS) {
-        setD(false);
+        if (tDHigh) { setD(false); tDLow = millis(); }
+        printCsv(trialResult);
         if (trial >= nTrials) {
           Serial.print("# done: "); Serial.print(trial); Serial.print(" trials, ");
           Serial.print(nOk); Serial.print(" OK, "); Serial.print(nTimeout); Serial.print(" timeouts");
@@ -345,7 +384,9 @@ void handleSerial() {
         setA(false); setD(false); manualA = manualD = false;
         trial = 0; nOk = 0; nTimeout = 0; sumStable = 0;
         Serial.print("# run: "); Serial.print(nTrials); Serial.println(" trials. Times in ms from wire a HIGH. x = abort");
-        Serial.println("trial,t_a_ms,first_rise_ms,stable_ms,v_settled_V,new_readings,result");
+        Serial.println("# TRIALHDR trial,a_high_ms,a_low_ms,d_high_ms,d_low_ms,first_rise_ms,stable_ms,v_settled_V,new_readings,result");
+        Serial.println("time_s,trial,a,d,ch1_V,seq,new_reading,event");
+        runT0 = millis();
         startTrial();
         break;
       case 'x': abortRun("x typed"); Serial.println("# wire a LOW, wire d LOW"); break;
@@ -380,7 +421,7 @@ void setup() {
   pinMode(PIN_D, OUTPUT); setD(false);
   Serial.begin(115200);
   uint32_t t0 = millis(); while (!Serial && millis() - t0 < 3000) {}
-  Serial.println("# GIGA Latency Test v1.0  (MRV / ELEC 491 Group 208)");
+  Serial.println("# GIGA Latency Test v1.2  (MRV / ELEC 491 Group 208)");
   randomSeed(analogRead(A0) ^ micros());
   printHelp();
   lastWifiTry = millis() - WIFI_RETRY_MS;     // try Wi-Fi straight away
